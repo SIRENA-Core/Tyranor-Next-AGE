@@ -127,7 +127,11 @@ jobs:
             "https://github.com/godotengine/godot-builds/releases/download/4.7-stable/Godot_v4.7-stable_mono_linux_x86_64.zip"
           echo "69e855001e34b108eb8124ff1eae8445026b2a30a83b6e6314f705ae963d0fe1  ${{ runner.temp }}/godot.zip" | sha256sum -c -
           unzip -oq "${{ runner.temp }}/godot.zip" -d "$GODOT_ROOT"
-          mv "$GODOT_ROOT"/Godot_v4.7-stable_mono_linux.x86_64 "$GODOT_ROOT/godot"
+          if [ -d "$GODOT_ROOT/Godot_v4.7-stable_mono_linux_x86_64" ]; then
+            mv "$GODOT_ROOT"/Godot_v4.7-stable_mono_linux_x86_64/* "$GODOT_ROOT"/
+            rmdir "$GODOT_ROOT/Godot_v4.7-stable_mono_linux_x86_64"
+          fi
+          mv "$GODOT_ROOT/Godot_v4.7-stable_mono_linux.x86_64" "$GODOT_ROOT/godot"
           chmod +x "$GODOT_ROOT/godot"
           touch "$GODOT_ROOT/_sc_"
 
@@ -135,10 +139,15 @@ jobs:
             "https://github.com/godotengine/godot-builds/releases/download/4.7-stable/Godot_v4.7-stable_mono_export_templates.tpz"
           echo "4c02a0b99ad9c5bc243c2e79468628db3df89350d9db8fc995988f69d126e069  ${{ runner.temp }}/templates.tpz" | sha256sum -c -
           mkdir -p "${{ runner.temp }}/tpl-extract"
-          unzip -oq "${{ runner.temp }}/templates.tpz" "templates/android_source.zip" -d "${{ runner.temp }}/tpl-extract"
+          unzip -oq "${{ runner.temp }}/templates.tpz" \
+            "templates/android_source.zip" \
+            "templates/android_release.apk" \
+            "templates/android_debug.apk" \
+            "templates/version.txt" \
+            -d "${{ runner.temp }}/tpl-extract"
           mkdir -p "$GODOT_ROOT/editor_data/export_templates/4.7.stable.mono"
-          mv "${{ runner.temp }}/tpl-extract/templates/android_source.zip" \
-            "$GODOT_ROOT/editor_data/export_templates/4.7.stable.mono/android_source.zip"
+          mv "${{ runner.temp }}/tpl-extract/templates/"* \
+            "$GODOT_ROOT/editor_data/export_templates/4.7.stable.mono/"
 
           cat > "$GODOT_ROOT/editor_data/editor_settings-4.7.tres" <<EOF
           [gd_resource type="EditorSettings" format=3]
