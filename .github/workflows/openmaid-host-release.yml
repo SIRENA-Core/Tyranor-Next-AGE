@@ -106,8 +106,11 @@ jobs:
             engine/openmaid/host-apk/src/test/java/com/tyranor/next/age/AgeHostTests.java
           java -cp "${{ runner.temp }}/host-tests" com.tyranor.next.age.AgeHostTests engine/openmaid/profiles.json
 
-          (cd "${{ runner.temp }}/openmaid-src" && python3 -X utf8 tools/opcodes_build.py --build)
+          (cd "${{ runner.temp }}/openmaid-src" && python3 -B -X utf8 tools/opcodes_build.py --build)
           dotnet test "${{ runner.temp }}/openmaid-src/android/tests/Ome.Android.Tests.csproj" -c Release
+          # build-apk.py 会再次校验上游目录洁净度（含 --ignored）；清理单测与脚本生成的忽略产物，保留已暂存补丁。
+          git -C "${{ runner.temp }}/openmaid-src" clean -fdX
+          find "${{ runner.temp }}/openmaid-src" -name "__pycache__" -prune -exec rm -rf {} +
 
       - name: 安装 Android SDK 组件、.NET android 工作负载与 Godot 4.7 .NET
         run: |
