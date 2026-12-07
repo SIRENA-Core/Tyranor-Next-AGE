@@ -37,8 +37,8 @@
     "launchAction": "com.tyranor.next.action.LAUNCH_AGE",
     "minSdk": 24,
     "targetSdk": 36,
-    "versionCode": 1,
-    "versionName": "0.1.0",
+    "versionCode": 2,
+    "versionName": "1.0.0",
     "dotNetVersion": "10.0",
     "godotVersion": "4.7.stable.mono"
   },
