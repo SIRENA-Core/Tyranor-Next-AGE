@@ -160,6 +160,8 @@ jobs:
           export/android/android_sdk_path = "${ANDROID_HOME}"
           EOF
           echo "OME_GODOT_CONSOLE=$GODOT_ROOT/godot" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${ANDROID_HOME}/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/29.0.14206865" >> "$GITHUB_ENV"
 
       - name: 构建并校验 Tyranor-Next-AGE 外置宿主 APK
         env:

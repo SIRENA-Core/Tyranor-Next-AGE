@@ -123,13 +123,13 @@ def find_sdk_tool(android_sdk: Path, build_tools_version: str, name: str) -> Pat
 
 
 def find_ndk_dir(android_sdk: Path, expected_ndk: str) -> Path:
+    pinned = android_sdk / "ndk" / expected_ndk
+    if (pinned / "source.properties").is_file():
+        return pinned.resolve()
     for env_var in ("ANDROID_NDK_HOME", "ANDROID_NDK_ROOT"):
         val = os.environ.get(env_var)
         if val and (Path(val) / "source.properties").is_file():
             return Path(val).resolve()
-    pinned = android_sdk / "ndk" / expected_ndk
-    if (pinned / "source.properties").is_file():
-        return pinned.resolve()
     ndk_root = android_sdk / "ndk"
     if ndk_root.is_dir():
         for entry in sorted(ndk_root.iterdir(), reverse=True):
