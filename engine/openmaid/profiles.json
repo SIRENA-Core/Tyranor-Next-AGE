@@ -1,0 +1,353 @@
+{
+  "schemaVersion": 1,
+  "engine": "age",
+  "upstreamCommit": "eca38ffeeca50c4ff8fa4426520504d40c4ace9a",
+  "upstreamTag": "v0.14.0",
+  "detect": {
+    "catalogFile": "SYS4INI.BIN",
+    "caseInsensitive": true,
+    "headerEncoding": "cp932"
+  },
+  "profiles": [
+    {
+      "id": "amayui",
+      "displayTitle": "Amayui Castle Meister",
+      "catalogIdentities": [
+        {
+          "catalogRevision": "S4IC450",
+          "title": "天結いキャッスルマイスター"
+        }
+      ],
+      "scriptRevisions": [
+        "SYS4450"
+      ],
+      "engineBuild": "4.60B",
+      "engineAbiId": "SYS4450",
+      "naturalBootScript": "SYSTEM4.BIN",
+      "support": {
+        "play": "P3",
+        "modding": "M3"
+      }
+    },
+    {
+      "id": "arterial",
+      "displayTitle": "Soukoku no Arterial",
+      "catalogIdentities": [
+        {
+          "catalogRevision": "S4IC438",
+          "title": "創刻のアテリアル"
+        }
+      ],
+      "scriptRevisions": [
+        "SYS4438"
+      ],
+      "engineBuild": "4.38D",
+      "engineAbiId": "SYS4438",
+      "naturalBootScript": "SYSTEM4.BIN",
+      "support": {
+        "play": "P3",
+        "modding": "M3"
+      }
+    },
+    {
+      "id": "bg0",
+      "displayTitle": "Ikusa Megami ZERO",
+      "catalogIdentities": [
+        {
+          "catalogRevision": "S4IC415",
+          "title": "戦女神ZERO"
+        }
+      ],
+      "scriptRevisions": [
+        "SYS4415"
+      ],
+      "engineBuild": "4.15D",
+      "engineAbiId": "SYS4415",
+      "naturalBootScript": "SYSTEM4.BIN",
+      "support": {
+        "play": "P3",
+        "modding": "M3"
+      }
+    },
+    {
+      "id": "fuukan",
+      "displayTitle": "Fuukan no Grasesta",
+      "catalogIdentities": [
+        {
+          "catalogRevision": "S4IC472",
+          "title": "封緘のグラセスタ"
+        }
+      ],
+      "scriptRevisions": [
+        "SYS4472"
+      ],
+      "engineBuild": "4.72",
+      "engineAbiId": "SYS4472",
+      "naturalBootScript": "SYSTEM4.BIN",
+      "support": {
+        "play": "P3",
+        "modding": "M3"
+      }
+    },
+    {
+      "id": "himegari",
+      "displayTitle": "Himegari Dungeon Meister",
+      "catalogIdentities": [
+        {
+          "catalogRevision": "S4IC422",
+          "title": "姫狩りダンジョンマイスター"
+        }
+      ],
+      "scriptRevisions": [
+        "SYS4422"
+      ],
+      "engineBuild": "4.24J",
+      "engineAbiId": "SYS4422",
+      "naturalBootScript": "SYSTEM4.BIN",
+      "support": {
+        "play": "P3",
+        "modding": "M3"
+      }
+    },
+    {
+      "id": "kamidori",
+      "displayTitle": "Kamidori Alchemy Meister",
+      "catalogIdentities": [
+        {
+          "catalogRevision": "S4IC433",
+          "title": "神採りアルケミーマイスター"
+        }
+      ],
+      "scriptRevisions": [
+        "SYS4433"
+      ],
+      "engineBuild": "4.33G",
+      "engineAbiId": "SYS4433",
+      "naturalBootScript": "SYSTEM4.BIN",
+      "support": {
+        "play": "P3",
+        "modding": "M3"
+      }
+    },
+    {
+      "id": "koukaku",
+      "displayTitle": "Madou Koukaku",
+      "catalogIdentities": [
+        {
+          "catalogRevision": "S4IC443",
+          "title": "魔導巧殻 ～闇の月女神は導国で詠う～"
+        }
+      ],
+      "scriptRevisions": [
+        "SYS4443"
+      ],
+      "engineBuild": "4.43B",
+      "engineAbiId": "SYS4443",
+      "naturalBootScript": "SYSTEM4.BIN",
+      "support": {
+        "play": "P3",
+        "modding": "M3"
+      }
+    },
+    {
+      "id": "labyrinth",
+      "displayTitle": "Amayui Labyrinth Meister",
+      "catalogIdentities": [
+        {
+          "catalogRevision": "S4IC485",
+          "title": "天結いラビリンスマイスター"
+        }
+      ],
+      "scriptRevisions": [
+        "SYS4485"
+      ],
+      "engineBuild": "4.85Q",
+      "engineAbiId": "SYS4485",
+      "naturalBootScript": "SYSTEM4.BIN",
+      "support": {
+        "play": "P3",
+        "modding": "M3"
+      }
+    },
+    {
+      "id": "ladea",
+      "displayTitle": "Tenbin no La DEA",
+      "catalogIdentities": [
+        {
+          "catalogRevision": "S4IC445",
+          "title": "天秤のLa DEA。 ～戦女神MEMORIA～"
+        }
+      ],
+      "scriptRevisions": [
+        "SYS4445"
+      ],
+      "engineBuild": "4.45D",
+      "engineAbiId": "SYS4445",
+      "naturalBootScript": "SYSTEM4.BIN",
+      "support": {
+        "play": "P3",
+        "modding": "M3"
+      }
+    },
+    {
+      "id": "rhapsody",
+      "displayTitle": "Kami no Rhapsody",
+      "catalogIdentities": [
+        {
+          "catalogRevision": "S4IC446",
+          "title": "神のラプソディ"
+        }
+      ],
+      "scriptRevisions": [
+        "SYS4446"
+      ],
+      "engineBuild": "4.46E",
+      "engineAbiId": "SYS4446",
+      "naturalBootScript": "SYSTEM4.BIN",
+      "support": {
+        "play": "P3",
+        "modding": "M3"
+      }
+    },
+    {
+      "id": "sankai",
+      "displayTitle": "Sankaiou no Yubiwa",
+      "catalogIdentities": [
+        {
+          "catalogRevision": "S4IC448",
+          "title": "珊海王の円環"
+        }
+      ],
+      "scriptRevisions": [
+        "SYS4448"
+      ],
+      "engineBuild": "4.48I",
+      "engineAbiId": "SYS4448",
+      "naturalBootScript": "SYSTEM4.BIN",
+      "support": {
+        "play": "P3",
+        "modding": "M3"
+      }
+    },
+    {
+      "id": "tenmei",
+      "displayTitle": "Tenmei no Conquista",
+      "catalogIdentities": [
+        {
+          "catalogRevision": "S4IC482",
+          "title": "天冥のコンキスタ"
+        }
+      ],
+      "scriptRevisions": [
+        "SYS4482"
+      ],
+      "engineBuild": "4.82J",
+      "engineAbiId": "SYS4482",
+      "naturalBootScript": "SYSTEM4.BIN",
+      "support": {
+        "play": "P3",
+        "modding": "M3"
+      }
+    },
+    {
+      "id": "verita",
+      "displayTitle": "Ikusa Megami VERITA",
+      "catalogIdentities": [
+        {
+          "catalogRevision": "S4IC424",
+          "title": "戦女神VERITA"
+        }
+      ],
+      "scriptRevisions": [
+        "SYS4424"
+      ],
+      "engineBuild": "4.24N",
+      "engineAbiId": "SYS4424",
+      "naturalBootScript": "SYSTEM4.BIN",
+      "support": {
+        "play": "P3",
+        "modding": "M3"
+      }
+    }
+  ],
+  "catalogRevisionMap": {
+    "S4IC415": [
+      {
+        "profileId": "bg0",
+        "title": "戦女神ZERO"
+      }
+    ],
+    "S4IC422": [
+      {
+        "profileId": "himegari",
+        "title": "姫狩りダンジョンマイスター"
+      }
+    ],
+    "S4IC424": [
+      {
+        "profileId": "verita",
+        "title": "戦女神VERITA"
+      }
+    ],
+    "S4IC433": [
+      {
+        "profileId": "kamidori",
+        "title": "神採りアルケミーマイスター"
+      }
+    ],
+    "S4IC438": [
+      {
+        "profileId": "arterial",
+        "title": "創刻のアテリアル"
+      }
+    ],
+    "S4IC443": [
+      {
+        "profileId": "koukaku",
+        "title": "魔導巧殻 ～闇の月女神は導国で詠う～"
+      }
+    ],
+    "S4IC445": [
+      {
+        "profileId": "ladea",
+        "title": "天秤のLa DEA。 ～戦女神MEMORIA～"
+      }
+    ],
+    "S4IC446": [
+      {
+        "profileId": "rhapsody",
+        "title": "神のラプソディ"
+      }
+    ],
+    "S4IC448": [
+      {
+        "profileId": "sankai",
+        "title": "珊海王の円環"
+      }
+    ],
+    "S4IC450": [
+      {
+        "profileId": "amayui",
+        "title": "天結いキャッスルマイスター"
+      }
+    ],
+    "S4IC472": [
+      {
+        "profileId": "fuukan",
+        "title": "封緘のグラセスタ"
+      }
+    ],
+    "S4IC482": [
+      {
+        "profileId": "tenmei",
+        "title": "天冥のコンキスタ"
+      }
+    ],
+    "S4IC485": [
+      {
+        "profileId": "labyrinth",
+        "title": "天結いラビリンスマイスター"
+      }
+    ]
+  }
+}

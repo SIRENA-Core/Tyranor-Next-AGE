@@ -1,0 +1,5 @@
+# 按顺序应用到 OpenMaidEngine 上游提交的补丁列表（由 export-patches.py 生成，勿手改）
+0001-tyn-add-Android-hosting-library-save-recovery-and-Ch.patch
+0002-tyn-add-standalone-Android-Godot-runtime-UI-overlays.patch
+0003-tyn-add-Android-SAF-plugin-and-dual-ABI-FFmpeg-build.patch
+0004-tyn-add-Android-unit-tests-and-isolated-APK-export-t.patch

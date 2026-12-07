@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <string name="tyn_app_name">Tyranor Next · AGE</string>
+  <string name="tyn_err_title">AGE ゲームを起動できません</string>
+  <string name="tyn_err_invalid_request">起動パラメータが不正です: %1$s</string>
+  <string name="tyn_err_storage_permission">外部ストレージ内のゲームフォルダを読み取るには「すべてのファイルへのアクセス」権限が必要です。許可すると自動的に起動します。</string>
+  <string name="tyn_err_open_failed">ゲーム実行環境の準備に失敗しました: %1$s</string>
+  <string name="tyn_btn_grant_permission">権限を許可</string>
+  <string name="tyn_btn_close">閉じる</string>
+</resources>

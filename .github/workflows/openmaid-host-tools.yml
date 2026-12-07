@@ -1,0 +1,68 @@
+name: OpenMaid Host Tools CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-tools-and-patches:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: 检出宿主仓库
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 安装 JDK 17、Python 3.12 与 .NET 10 SDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.404"
+
+      - name: 运行 Python 工具链单元测试、补丁完整性与 Manifest 静态校验
+        run: |
+          python3 tools/openmaid/check-host-manifest.py
+          python3 tools/openmaid/test-host-manifest.py
+          python3 tools/openmaid/test-upstream-integrity.py
+          python3 tools/openmaid/test-patch-series.py
+          python3 tools/openmaid/test-export-catalog.py
+          python3 tools/openmaid/test-sync-upstream.py
+          python3 tools/openmaid/verify-upstream.py --series-only
+
+      - name: 运行 Java 宿主契约单元测试
+        run: |
+          mkdir -p "${{ runner.temp }}/host-tests"
+          javac --release 17 -encoding UTF-8 -d "${{ runner.temp }}/host-tests" \
+            engine/openmaid/host-apk/src/main/java/com/tyranor/next/age/AgeContract.java \
+            engine/openmaid/host-apk/src/main/java/com/tyranor/next/age/AgeCatalog.java \
+            engine/openmaid/host-apk/src/main/java/com/tyranor/next/age/AgeSettings.java \
+            engine/openmaid/host-apk/src/main/java/com/tyranor/next/age/AgeRequest.java \
+            engine/openmaid/host-apk/src/test/java/com/tyranor/next/age/AgeHostTests.java
+          java -cp "${{ runner.temp }}/host-tests" com.tyranor.next.age.AgeHostTests engine/openmaid/profiles.json
+
+      - name: 校验锁定上游提交、应用补丁、生成目录并跑通 Android 专项单测与受管编译
+        run: |
+          REPO_URL=$(jq -r '.upstream.repo' engine/openmaid/source-lock.json)
+          COMMIT_SHA=$(jq -r '.upstream.commit' engine/openmaid/source-lock.json)
+          git -c core.autocrlf=false clone "$REPO_URL" "${{ runner.temp }}/openmaid-src"
+          git -C "${{ runner.temp }}/openmaid-src" checkout --detach "$COMMIT_SHA"
+          python3 tools/openmaid/verify-upstream.py --source "${{ runner.temp }}/openmaid-src"
+          python3 tools/openmaid/apply-patches.py --source "${{ runner.temp }}/openmaid-src"
+          python3 tools/openmaid/verify-upstream.py --source "${{ runner.temp }}/openmaid-src" --patched
+          python3 tools/openmaid/export-catalog.py --source "${{ runner.temp }}/openmaid-src" --check
+          (cd "${{ runner.temp }}/openmaid-src" && python3 -X utf8 tools/opcodes_build.py --build)
+          dotnet test "${{ runner.temp }}/openmaid-src/android/tests/Ome.Android.Tests.csproj" -c Release
+          dotnet build "${{ runner.temp }}/openmaid-src/android/godot/OME.csproj" -c Release

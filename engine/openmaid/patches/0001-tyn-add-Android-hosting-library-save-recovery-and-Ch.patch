@@ -1,0 +1,2242 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tyranor Next <tyranor@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 00:37:14 -0800
+Subject: [PATCH] tyn: add Android hosting library, save recovery, and Chinese
+ text support
+
+
+diff --git a/android/.gitignore b/android/.gitignore
+new file mode 100644
+index 0000000000000000000000000000000000000000..452f54192dab1d3c7b736d035d02c61d88a9f804
+--- /dev/null
++++ b/android/.gitignore
+@@ -0,0 +1,4 @@
++**/bin/
++**/obj/
++/godot/android/
++/godot/export_presets.cfg
+diff --git a/android/hosting/AndroidChineseText.cs b/android/hosting/AndroidChineseText.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a5fdc000d460f779fffc96fc6668bd753f01488f
+--- /dev/null
++++ b/android/hosting/AndroidChineseText.cs
+@@ -0,0 +1,167 @@
++using System.Text;
++using Ome.Engine.Localization;
++using Ome.Engine.Model;
++using Ome.Engine.Sys4;
++
++namespace Ome.Android.Hosting;
++
++/// <summary>
++/// Chinese translations made in place for Windows: the patched scripts hold GBK (CP936) bytes and a hooked executable
++/// draws them. The engine reads every script string through CP932, which keeps each byte (<see cref="Sys4TextEncoding"/>
++/// encodes it back exactly), so the bytes can be recovered and read as GBK at the point a string is drawn. Scripts,
++/// string lengths, History and saves keep the original bytes, as the patched Windows game keeps them.
++/// </summary>
++public static class AndroidChineseText
++{
++    public const string LanguageTag = "zh-hans";
++
++    /// <summary>A script with at least this many GBK strings, making up most of its non-ASCII text, was translated.
++    /// </summary>
++    private const int MinimumStrings = 12;
++    private const double MinimumShare = 0.6;
++
++    private static readonly Encoding Gbk = CreateGbk();
++
++    /// <summary>
++    /// The GBK reading of a string the engine decoded as CP932, or null when it is not GBK Chinese. Japanese
++    /// double-byte text only has lead bytes 81 to 9F and E0 to FC. Most GB 2312 lead bytes lie between those, where
++    /// CP932 reads a half-width katakana; so Chinese needs such a katakana, and at least half of its GBK pairs in
++    /// GB 2312's rows (translators also use GBK's other characters, such as Japanese forms of kanji).
++    /// </summary>
++    public static string? TryDecode(string text)
++    {
++        if (string.IsNullOrEmpty(text) || !text.Any(c => c is >= '｡' and <= 'ﾟ')) return null;
++
++        byte[] bytes;
++        try
++        {
++            bytes = Sys4TextEncoding.Strict.GetBytes(text);
++        }
++        catch (EncoderFallbackException)
++        {
++            return null;   // Not a string read from a script: it has characters CP932 lacks.
++        }
++
++        var decoded = new StringBuilder(bytes.Length);
++        int pairs = 0, common = 0, run = 0;
++        try
++        {
++            for (int i = 0; i < bytes.Length; i++)
++            {
++                byte lead = bytes[i];
++                if (lead < 0x80) continue;
++                if (lead is 0x80 or 0xff || i + 1 >= bytes.Length) return null;
++                byte trail = bytes[i + 1];
++                if (trail is < 0x40 or 0x7f or 0xff) return null;
++                if (EngineCharacter(lead, trail) is { } character)
++                {
++                    decoded.Append(Gbk.GetString(bytes, run, i - run)).Append(character);
++                    run = i + 2;
++                }
++                else
++                {
++                    pairs++;
++                    // GB 2312: punctuation, kana and symbols in rows A1 to A9, hanzi in rows B0 to F7.
++                    if (trail >= 0xa1 && (lead is >= 0xa1 and <= 0xa9 || lead is >= 0xb0 and <= 0xf7)) common++;
++                }
++                i++;
++            }
++            if (pairs == 0 || common * 2 < pairs) return null;
++            decoded.Append(Gbk.GetString(bytes, run, bytes.Length - run));
++        }
++        catch (DecoderFallbackException)
++        {
++            return null;
++        }
++        string result = decoded.ToString();
++        foreach (char c in result)
++            if (c is >= '\ue000' and <= '\uf8ff') return null;   // Unassigned pairs map to private use.
++        return result;
++    }
++
++    // The engine writes the digits and padding it builds itself in CP932 (a day number in front of a translated
++    // "day"). GBK has only very rare hanzi at these codes, so read them as the engine meant them.
++    private static char? EngineCharacter(byte lead, byte trail) => (lead, trail) switch
++    {
++        (0x81, 0x40) => '\u3000',
++        (0x82, >= 0x4f and <= 0x58) => (char)('\uff10' + trail - 0x4f),
++        (0x82, >= 0x60 and <= 0x79) => (char)('\uff21' + trail - 0x60),
++        (0x82, >= 0x81 and <= 0x9a) => (char)('\uff41' + trail - 0x81),
++        _ => null,
++    };
++
++    /// <summary>Whether one script's inline strings are mostly GBK Chinese.</summary>
++    public static bool IsTranslatedScript(IEnumerable<string> strings)
++    {
++        int chinese = 0, other = 0;
++        foreach (string text in strings)
++        {
++            if (!text.Any(c => c >= 0x80)) continue;
++            if (TryDecode(text) != null) chinese++;
++            else other++;
++        }
++        return chinese >= MinimumStrings && chinese >= (chinese + other) * MinimumShare;
++    }
++
++    /// <summary>
++    /// Looks for translated scripts in the install, loose files first (where an in-place patch usually puts them), then
++    /// scene scripts from the archives (for a repacked patch). Returns the first translated script's name, or null.
++    /// Scripts are read through <paramref name="store"/> without marking them as opened.
++    /// </summary>
++    public static string? FindTranslatedScript(Sys4AssetCatalog catalog, IAssetStore store, OpcodeTable table,
++                                               IReadOnlyList<string> looseRoots, int limit = 48,
++                                               CancellationToken cancellation = default)
++    {
++        var loose = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
++        foreach (string root in looseRoots)
++        {
++            try
++            {
++                foreach (string path in InstallFileNames.Enumerate(root, "*.BIN")) loose.Add(Path.GetFileName(path));
++            }
++            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
++            {
++                // A root that cannot be listed serves no loose scripts here; the archive sample still runs.
++            }
++        }
++
++        var scripts = catalog.EnumerateScripts().Where(entry => !entry.Asset.IsPlaceholder && entry.Asset.Size > 0)
++            .ToArray();
++        var scenes = scripts.Where(entry => entry.Asset.Name.Contains("SC", StringComparison.OrdinalIgnoreCase));
++        IEnumerable<PackedAssetEntry> sample =
++            scenes.Where(entry => loose.Contains(entry.Asset.Name)).Take(limit)
++                .Concat(scripts.Where(entry => loose.Contains(entry.Asset.Name)).Take(limit))
++                .Concat(scenes.Take(limit / 4))
++                .DistinctBy(entry => entry.PackedId);
++        foreach (PackedAssetEntry entry in sample)
++        {
++            cancellation.ThrowIfCancellationRequested();
++            try
++            {
++                Script script = Sys4Loader.Parse(store.ReadAll(entry.Asset), table, entry.Asset.Name,
++                                                 unchecked((uint)entry.PackedId));
++                if (IsTranslatedScript(script.Strings.Values)) return entry.Asset.Name;
++            }
++            catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException
++                                           or Sys4OpcodeDecodeException or ArgumentException
++                                           or IndexOutOfRangeException or OverflowException)
++            {
++                // The game reports a broken script when it loads it; detection only skips it.
++            }
++        }
++        return null;
++    }
++
++    private static Encoding CreateGbk()
++    {
++        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
++        return Encoding.GetEncoding(936, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
++    }
++}
++
++/// <summary>Reads script text that is GBK as Chinese, after any catalog entry has had its say.</summary>
++public sealed class AndroidGbkTextFilter : ITextFilter
++{
++    public string? Present(in TextFilterInput input)
++        => input.CatalogText == null ? AndroidChineseText.TryDecode(input.Source) : null;
++}
+diff --git a/android/hosting/AndroidGameLaunch.cs b/android/hosting/AndroidGameLaunch.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..878f6145b37e13a9efc71380069f4e15ae1a9e8f
+--- /dev/null
++++ b/android/hosting/AndroidGameLaunch.cs
+@@ -0,0 +1,378 @@
++using System.Text.Json;
++using System.Text.Json.Serialization;
++using Ome.Engine.Profiles;
++using Ome.Engine.Sys4;
++
++namespace Ome.Engine.Hosting;
++
++public sealed record AndroidLaunchConfig(string? GameRoot = null, bool NoMods = true, string? Language = null,
++                                         string? ChineseText = null, bool TouchControls = true, bool TynHost = false)
++{
++    /// <summary><see cref="ChineseText"/> values: read script text as GBK without looking for a translation, or
++    /// never. Without either, the install's scripts decide.</summary>
++    public const string ChineseOn = "on", ChineseOff = "off";
++
++    public static AndroidLaunchConfig Parse(string json)
++    {
++        var config = JsonSerializer.Deserialize(json, AndroidLaunchJsonContext.Default.AndroidLaunchConfig)
++            ?? throw new JsonException("Expected an Android launch configuration object.");
++        if (config.GameRoot != null && string.IsNullOrWhiteSpace(config.GameRoot))
++            throw new JsonException("gameRoot must be a nonempty directory path.");
++        if (config.ChineseText is not (null or "auto" or ChineseOn or ChineseOff))
++            throw new JsonException("chineseText must be \"auto\", \"on\" or \"off\".");
++        return config;
++    }
++}
++
++[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
++[JsonSerializable(typeof(AndroidLaunchConfig))]
++internal sealed partial class AndroidLaunchJsonContext : JsonSerializerContext;
++
++public sealed record AndroidGameInstall(string Root, string CatalogPath, string[] Arguments, Sys4AssetCatalog Catalog);
++
++/// <summary>A readable AGE/SYS4 install the engine has no profile for.</summary>
++public sealed class UnsupportedGameException(GameCatalogIdentity identity) : IOException(Describe(identity))
++{
++    public GameCatalogIdentity Identity { get; } = identity;
++
++    private static string Describe(GameCatalogIdentity identity)
++    {
++        var profiles = GameProfileRegistry.BuiltIn.Profiles;
++        string[] sameRevision = profiles
++            .Where(profile => profile.CatalogIdentities.Any(known => known.CatalogRevision == identity.CatalogRevision))
++            .Select(profile => profile.Id).ToArray();
++        return $"检测到 AGE/SYS4 游戏，但引擎尚未登记：{identity.CatalogRevision} / {identity.Title}。"
++               + (sameRevision.Length == 0
++                   ? "引擎中没有相同目录版本的作品。"
++                   : $"目录版本相同的已登记作品：{string.Join("、", sameRevision)}（标题不同，不会自动按它运行）。")
++               + $"已登记：{string.Join("、", profiles.Select(profile => profile.Id))}。";
++    }
++}
++
++/// <summary>Android's launch arguments and read-only game-install checks, independent of Godot.</summary>
++public static class AndroidGameLaunch
++{
++    private const string NoModsOption = "--no-mods";
++    private const int SearchDepth = 2;
++    private static readonly string[] SharedGameDirectories =
++    [
++        "/sdcard/Download/OME",
++        "/mnt/shared/MuMuShared/Download/OME",
++        "/sdcard/OpenMaidEngine",
++    ];
++
++    public static IReadOnlyList<string> CandidateRoots(
++        IReadOnlyList<string> commandLine, AndroidLaunchConfig config, string? externalFilesDirectory,
++        string workingDirectory, IReadOnlyList<string>? sharedRoots = null,
++        IReadOnlyList<string>? sharedGameDirectories = null)
++    {
++        var roots = new List<string>();
++        Add(StripRootOptions(commandLine));
++        Add(config.GameRoot);
++        // The app's own installs come before shared storage. Every folder there is a candidate, so that an incomplete
++        // copy is reported rather than ignored.
++        if (!string.IsNullOrEmpty(externalFilesDirectory))
++            AddFolders(Path.Combine(externalFilesDirectory, "games"));
++        var sharedDirectories = sharedGameDirectories ?? (sharedRoots == null ? SharedGameDirectories : []);
++        if (sharedRoots != null)
++        {
++            foreach (string root in sharedRoots) Add(root);
++        }
++        foreach (string parent in sharedDirectories)
++        {
++            if (HasCatalog(parent)) Add(parent);
++            Discover(parent, SearchDepth);
++        }
++        if (sharedRoots == null)
++        {
++            // A device may allow opening a known path but not listing its parent: try folders named by profile ids.
++            foreach (string parent in sharedDirectories)
++            {
++                bool listed = CanList(parent);
++                foreach (var profile in GameProfileRegistry.BuiltIn.Profiles)
++                {
++                    string root = Path.Combine(parent, profile.Id);
++                    if (!listed || Directory.Exists(root)) Add(root);
++                }
++            }
++        }
++        return roots;
++
++        void AddFolders(string directory)
++        {
++            try
++            {
++                foreach (string child in Directory.EnumerateDirectories(directory).Order(StringComparer.Ordinal))
++                    if (!Path.GetFileName(child).StartsWith('.')) Add(child);
++            }
++            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
++            {
++                // No app storage games yet, or none that can be listed.
++            }
++        }
++
++        static bool HasCatalog(string directory)
++        {
++            try
++            {
++                return Directory.Exists(directory) && InstallFileNames.HasCatalog(directory);
++            }
++            catch (InvalidDataException)
++            {
++                return true;   // Install validation reports the ambiguous catalog.
++            }
++        }
++
++        // A folder with a catalog is an install, whatever it is called. Other folders are searched one level further,
++        // so that a game kept inside a download folder is still found.
++        void Discover(string directory, int depth)
++        {
++            try
++            {
++                foreach (string child in Directory.EnumerateDirectories(directory).Order(StringComparer.Ordinal))
++                {
++                    if (Path.GetFileName(child).StartsWith('.')) continue;
++                    try
++                    {
++                        if (InstallFileNames.HasCatalog(child)) Add(child);
++                        else if (depth > 1) Discover(child, depth - 1);
++                    }
++                    catch (InvalidDataException)
++                    {
++                        // Let install validation report the ambiguous catalog without losing sibling games.
++                        Add(child);
++                    }
++                }
++            }
++            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
++            {
++                // The next storage location may still be available, including a MuMu shared mount.
++            }
++        }
++
++        static bool CanList(string directory)
++        {
++            try
++            {
++                using var entries = Directory.EnumerateFileSystemEntries(directory).GetEnumerator();
++                _ = entries.MoveNext();
++                return true;
++            }
++            catch (DirectoryNotFoundException)
++            {
++                return true;   // Nothing is there to try either.
++            }
++            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
++            {
++                return false;
++            }
++        }
++
++        void Add(string? root)
++        {
++            if (root == null) return;
++            string absolute = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root, workingDirectory));
++            var comparison = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
++            if (!roots.Contains(absolute, comparison)) roots.Add(absolute);
++        }
++    }
++
++    public static string[] BuildArguments(
++        IReadOnlyList<string> commandLine, AndroidLaunchConfig config, string selectedRoot)
++    {
++        var arguments = new List<string>(commandLine.Count + 3);
++        StripRootOptions(commandLine, arguments);
++        arguments.Add(GameRootSelection.OptionName);
++        arguments.Add(selectedRoot);
++        if (config.NoMods && !arguments.Contains(NoModsOption)) arguments.Add(NoModsOption);
++        return arguments.ToArray();
++    }
++
++    /// <summary>Select the first candidate with a readable boot catalog and the archives it references.</summary>
++    public static AndroidGameInstall? FindInstall(
++        IReadOnlyList<string> commandLine, AndroidLaunchConfig config, IEnumerable<string> candidates,
++        Action<string, string> report, CancellationToken cancellation = default,
++        Action<UnsupportedGameException>? unsupported = null)
++    {
++        foreach (string candidate in candidates)
++        {
++            cancellation.ThrowIfCancellationRequested();
++            try
++            {
++                string catalogPath = FindCatalog(candidate);
++                string root = Path.GetDirectoryName(Path.GetFullPath(catalogPath))!;
++                string[] args = BuildArguments(commandLine, config, root);
++                var catalog = Sys4AssetCatalog.Load(catalogPath);
++                var identity = new GameCatalogIdentity(catalog.Magic, catalog.Title);
++                if (GameProfileSelection.RequestedGameId(args) == null
++                    && !GameProfileRegistry.BuiltIn.Profiles.Any(profile => profile.Matches(identity)))
++                    throw new UnsupportedGameException(identity);
++                string bootScript = GameProfileSelection.Resolve(args, identity).Profile.NaturalBootScript;
++                if (catalog.ResolveName(bootScript) is not { Size: > 0 })
++                    throw new FileNotFoundException($"SYS4INI.BIN has no {bootScript} payload.");
++
++                ValidateArchives(root, catalog.Files, cancellation);
++                foreach (Sys4AssetCatalog append in catalog.AppendPacks.Values)
++                    ValidateArchives(root, append.Files, cancellation);
++                report(root, "Catalog and referenced archives are readable.");
++                return new AndroidGameInstall(root, catalogPath, args, catalog);
++            }
++            catch (Exception error) when (error is IOException or UnauthorizedAccessException
++                                           or InvalidDataException or ArgumentException or OverflowException)
++            {
++                if (error is UnsupportedGameException unknown) unsupported?.Invoke(unknown);
++                report(candidate, error.Message);
++            }
++        }
++        return null;
++    }
++
++    /// <summary>
++    /// Whether a loose image under an AGF name holds a BMP, as translations that replace pictures often ship them (their
++    /// patched executable reads either). The engine reads such files only when asked (<c>--allow-bmp-as-agf</c>).
++    /// </summary>
++    public static bool HasBmpImages(IEnumerable<string> looseRoots)
++    {
++        Span<byte> magic = stackalloc byte[2];
++        foreach (string root in looseRoots)
++        {
++            try
++            {
++                foreach (string path in InstallFileNames.Enumerate(root, "*.AGF"))
++                {
++                    using FileStream file = File.OpenRead(path);
++                    if (file.ReadAtLeast(magic, 2, throwOnEndOfStream: false) == 2 && magic.SequenceEqual("BM"u8))
++                        return true;
++                }
++            }
++            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
++            {
++                // The game reports an unreadable file when it loads it.
++            }
++        }
++        return false;
++    }
++
++    private static string? StripRootOptions(IReadOnlyList<string> commandLine, List<string>? remaining = null)
++    {
++        string? root = null;
++        for (int i = 0; i < commandLine.Count; i++)
++        {
++            if (commandLine[i] != GameRootSelection.OptionName)
++            {
++                remaining?.Add(commandLine[i]);
++                continue;
++            }
++            if (i + 1 >= commandLine.Count || string.IsNullOrWhiteSpace(commandLine[i + 1])
++                || commandLine[i + 1].StartsWith("--", StringComparison.Ordinal))
++                throw new ArgumentException($"{GameRootSelection.OptionName} requires a directory path");
++            root = commandLine[++i];
++        }
++        return root;
++    }
++
++    public static string FindCatalog(string root)
++    {
++        try
++        {
++            using FileStream file = OpenInstallFile(root, InstallFileNames.CatalogName, out string path);
++            return path;
++        }
++        catch (DirectoryNotFoundException) when (!OperatingSystem.IsWindows())
++        {
++            string? directory = FindDirectory(root);
++            if (directory == null || directory == root) throw;
++            using FileStream file = OpenInstallFile(directory, InstallFileNames.CatalogName, out string path);
++            return path;
++        }
++    }
++
++    private static string? FindDirectory(string path)
++    {
++        if (Directory.Exists(path)) return path;
++        string? parent = Path.GetDirectoryName(path);
++        if (string.IsNullOrEmpty(parent) || FindDirectory(parent) is not { } foundParent) return null;
++        string name = Path.GetFileName(path);
++        string[] matches = Directory.EnumerateDirectories(foundParent)
++            .Where(directory => Path.GetFileName(directory).Equals(name, StringComparison.OrdinalIgnoreCase))
++            .ToArray();
++        if (matches.Length > 1)
++            throw new InvalidDataException($"{path}: multiple directories match this name ignoring case.");
++        return matches.FirstOrDefault();
++    }
++
++    /// <summary>Check only archives with live rows. Open one handle per archive and check ranges without reading
++    /// payloads. A loose installation can serve a row whose archive is absent or incomplete.</summary>
++    public static void ValidateArchives(string root, IEnumerable<AssetEntry> entries, CancellationToken cancellation = default)
++    {
++        foreach (var archive in entries.Where(entry => !entry.IsPlaceholder && entry.Size > 0)
++                                       .GroupBy(entry => entry.Archive, StringComparer.OrdinalIgnoreCase))
++        {
++            long length = -1;
++            Exception? openError = null;
++            try
++            {
++                using FileStream file = OpenInstallFile(root, archive.Key, out _);
++                length = file.Length;
++            }
++            catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
++            {
++                openError = error;
++            }
++            foreach (AssetEntry entry in archive)
++            {
++                cancellation.ThrowIfCancellationRequested();
++                if (length >= 0 && entry.Offset >= 0 && entry.Offset <= length && entry.Size <= length - entry.Offset)
++                    continue;
++                if (CanReadLooseFile(root, entry.Name)) continue;
++                string archiveName = string.IsNullOrWhiteSpace(archive.Key) ? "<unnamed archive>" : archive.Key;
++                string message = $"{archiveName} (required by {entry.Name})";
++                if (openError is FileNotFoundException missing)
++                    throw new FileNotFoundException($"{message}: file is missing", missing.FileName, missing);
++                if (openError is UnauthorizedAccessException denied)
++                    throw new UnauthorizedAccessException($"{message}: permission denied. {denied.Message}", denied);
++                if (openError != null)
++                    throw new InvalidDataException($"{message}: {openError.Message}", openError);
++                throw new InvalidDataException($"{message}: indexed range {entry.Offset}+{entry.Size} exceeds {length} bytes");
++            }
++        }
++    }
++
++    private static bool CanReadLooseFile(string root, string name)
++    {
++        try
++        {
++            using FileStream file = OpenInstallFile(root, name, out _);
++            return file.Length > 0;
++        }
++        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
++        {
++            return false;
++        }
++    }
++
++    private static FileStream OpenInstallFile(string root, string name, out string path)
++    {
++        if (string.IsNullOrWhiteSpace(name) || name is "." or ".." || Path.IsPathRooted(name)
++            || name.AsSpan().IndexOfAny('/', '\\') >= 0)
++            throw new InvalidDataException($"Invalid install filename '{name}'.");
++
++        path = Path.Combine(root, name);
++        try
++        {
++            return File.OpenRead(path);
++        }
++        catch (FileNotFoundException)
++        {
++            // Reuse AGE's case matching. If listing is denied, surface the access error rather than a missing file.
++            if (InstallFileNames.Find(root, name) is { } match)
++            {
++                path = match;
++                return File.OpenRead(path);
++            }
++            using var listing = Directory.EnumerateFileSystemEntries(root).GetEnumerator();
++            _ = listing.MoveNext();
++            throw;
++        }
++    }
++}
+diff --git a/android/hosting/AndroidGameLibrary.cs b/android/hosting/AndroidGameLibrary.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..83b73144a23d7da29d76efd35c1fe1a6e0c42880
+--- /dev/null
++++ b/android/hosting/AndroidGameLibrary.cs
+@@ -0,0 +1,350 @@
++using System.Text;
++using Ome.Engine.Hosting;
++using Ome.Engine.Profiles;
++using Ome.Engine.Sys4;
++
++namespace Ome.Android.Hosting;
++
++public sealed record AndroidLibraryGame(string Id, string Title, string Root, bool Managed);
++public sealed record AndroidUnsupportedGame(string Root, string CatalogRevision, string Title, string Reason);
++public sealed record AndroidLibrarySnapshot(IReadOnlyList<AndroidLibraryGame> Games, AndroidLibraryGame? Active,
++                                            IReadOnlyList<string> Warnings)
++{
++    /// <summary>Installs that read as AGE/SYS4 games but have no engine profile.</summary>
++    public IReadOnlyList<AndroidUnsupportedGame> Unsupported { get; init; } = [];
++}
++
++/// <summary>One managed installation per engine game id, and any number of installs found elsewhere. All staging and
++/// publication happen on one volume.</summary>
++public sealed class AndroidGameLibrary
++{
++    public const long ReserveBytes = 16 * 1024 * 1024;
++    private readonly object _gate = new();
++    private readonly Func<IEnumerable<string>> _discoverRoots;
++    private readonly string _incoming;
++    private readonly string _selection;
++    public string GamesDirectory { get; }
++    public string ArchivesDirectory { get; }
++
++    public AndroidGameLibrary(string externalFilesDirectory, IEnumerable<string>? discoveryRoots = null,
++                              Func<IEnumerable<string>>? discoverRoots = null)
++    {
++        string external = Path.GetFullPath(externalFilesDirectory);
++        GamesDirectory = Path.Combine(external, "games");
++        ArchivesDirectory = Path.Combine(external, ".saf-archives");
++        _incoming = Path.Combine(GamesDirectory, ".incoming");
++        _selection = Path.Combine(GamesDirectory, ".active-game");
++        string[] fixedRoots = (discoveryRoots ?? []).Select(Path.GetFullPath).ToArray();
++        _discoverRoots = discoverRoots == null ? () => fixedRoots : () => fixedRoots.Concat(discoverRoots());
++    }
++
++    public string NewImportPath() => Path.Combine(_incoming, Guid.NewGuid().ToString("N"));
++    public string NewArchivePath() => Path.Combine(ArchivesDirectory, Guid.NewGuid().ToString("N") + ".zip");
++
++    public static void CheckFreeSpace(long availableBytes, long requiredBytes = 0)
++    {
++        ArgumentOutOfRangeException.ThrowIfNegative(requiredBytes);
++        if (availableBytes < 0) throw new IOException("无法读取应用存储的可用空间。");
++        if (availableBytes < ReserveBytes || requiredBytes > availableBytes - ReserveBytes)
++            throw new IOException("应用存储空间不足，需预留 16 MiB。");
++    }
++
++    // Call once at application startup before handing any staging path to the native singleton.
++    public IReadOnlyList<string> RemoveAbandonedWork()
++    {
++        lock (_gate)
++        {
++            var warnings = new List<string>();
++            if (Directory.Exists(_incoming))
++            {
++                RequirePlainDirectory(_incoming);
++                foreach (string path in Directory.EnumerateDirectories(_incoming))
++                {
++                    if (!IsOperationName(Path.GetFileName(path))) continue;
++                    try { DeleteStagingPath(path); }
++                    catch (Exception error) when (IsFileError(error)) { warnings.Add(error.Message); }
++                }
++            }
++            if (Directory.Exists(ArchivesDirectory))
++            {
++                RequirePlainDirectory(ArchivesDirectory);
++                foreach (string path in Directory.EnumerateFiles(ArchivesDirectory))
++                {
++                    string name = Path.GetFileName(path);
++                    if (name.EndsWith(".part", StringComparison.Ordinal)) name = name[..^5];
++                    if (!name.EndsWith(".zip", StringComparison.Ordinal) || !IsOperationName(name[..^4])) continue;
++                    try { File.Delete(path); }
++                    catch (Exception error) when (IsFileError(error)) { warnings.Add(error.Message); }
++                }
++            }
++            if (Directory.Exists(GamesDirectory))
++            {
++                foreach (string path in Directory.EnumerateFiles(GamesDirectory, ".active-*.tmp"))
++                {
++                    if (!IsOperationName(Path.GetFileName(path)[8..^4])) continue;
++                    try { File.Delete(path); }
++                    catch (Exception error) when (IsFileError(error)) { warnings.Add(error.Message); }
++                }
++            }
++            return warnings;
++        }
++    }
++
++    public AndroidLibrarySnapshot Rescan(CancellationToken cancellation = default)
++    {
++        lock (_gate)
++        {
++            // Keyed by what the install holds, so that one folder seen through two mount points is listed once.
++            var entries = new Dictionary<string, AndroidLibraryGame>(StringComparer.Ordinal);
++            var unsupported = new Dictionary<string, AndroidUnsupportedGame>(StringComparer.Ordinal);
++            var warnings = new List<string>();
++            if (Directory.Exists(GamesDirectory))
++            {
++                RequirePlainDirectory(GamesDirectory);
++                foreach (string root in Directory.EnumerateDirectories(GamesDirectory).Order(StringComparer.Ordinal))
++                {
++                    string id = Path.GetFileName(root);
++                    if (IsGameId(id)) Register(root, id);
++                }
++            }
++            var managed = entries.Values.Select(game => game.Root).ToHashSet(StringComparer.Ordinal);
++            foreach (string root in _discoverRoots())
++            {
++                if (Directory.Exists(root) && !managed.Contains(Path.GetFullPath(root))) Register(root, null);
++            }
++            AndroidLibraryGame[] games = entries.Values.OrderBy(game => game.Id, StringComparer.Ordinal)
++                .ThenByDescending(game => game.Managed).ThenBy(game => game.Root, StringComparer.Ordinal).ToArray();
++            (string? activeId, string? activeRoot) = ReadActive();
++            AndroidLibraryGame? active = activeId == null ? null
++                : games.FirstOrDefault(game => game.Id == activeId && game.Root == activeRoot)
++                  ?? games.FirstOrDefault(game => game.Id == activeId);
++            if (activeId != null && active == null) warnings.Add($"无法读取当前游戏 {activeId}。");
++            return new AndroidLibrarySnapshot(games, active, warnings)
++            {
++                Unsupported = unsupported.Values.OrderBy(game => game.Root, StringComparer.Ordinal).ToArray(),
++            };
++
++            void Register(string root, string? expectedId)
++            {
++                cancellation.ThrowIfCancellationRequested();
++                try
++                {
++                    var game = Validate(root, expectedId != null, cancellation);
++                    if (expectedId != null && game.Id != expectedId)
++                        throw new InvalidDataException($"安装目录 {expectedId} 的目录标识为 {game.Id}。");
++                    entries.TryAdd(expectedId ?? Fingerprint(game.Root), game);
++                }
++                catch (UnsupportedGameException error)
++                {
++                    unsupported.TryAdd(Fingerprint(root), new AndroidUnsupportedGame(root,
++                        error.Identity.CatalogRevision, error.Identity.Title, error.Message));
++                }
++                catch (Exception error) when (IsFileError(error))
++                {
++                    warnings.Add($"{root}: {error.Message}");
++                }
++            }
++        }
++    }
++
++    private static string Fingerprint(string root)
++    {
++        var catalog = new FileInfo(InstallFileNames.CatalogPath(root));
++        return catalog.Exists
++            ? $"{Path.GetFileName(root)}|{catalog.Length}|{catalog.LastWriteTimeUtc.Ticks}"
++            : root;
++    }
++
++    public AndroidLibraryGame Select(string id, CancellationToken cancellation = default)
++    {
++        ArgumentException.ThrowIfNullOrWhiteSpace(id);
++        return Select(candidate => candidate.Id == id, id, cancellation);
++    }
++
++    /// <summary>Selects one install, which matters when several folders hold the same game.</summary>
++    public AndroidLibraryGame Select(AndroidLibraryGame install, CancellationToken cancellation = default)
++    {
++        ArgumentNullException.ThrowIfNull(install);
++        return Select(candidate => candidate.Id == install.Id && candidate.Root == install.Root, install.Id,
++                      cancellation);
++    }
++
++    private AndroidLibraryGame Select(Func<AndroidLibraryGame, bool> wanted, string id,
++                                      CancellationToken cancellation)
++    {
++        lock (_gate)
++        {
++            var game = Rescan(cancellation).Games.FirstOrDefault(wanted)
++                ?? throw new InvalidDataException($"未找到可用安装 {id}。");
++            cancellation.ThrowIfCancellationRequested();
++            WriteActive(game);
++            return game;
++        }
++    }
++
++    /// <summary>Whether the player asked for this game's text as the scripts decode, without reading GBK Chinese.
++    /// </summary>
++    public bool UsesOriginalText(string id) => IsGameId(id) && File.Exists(OriginalTextMarker(id));
++
++    public void SetOriginalText(string id, bool original)
++    {
++        if (!IsGameId(id)) throw new ArgumentException("游戏 ID 无效。", nameof(id));
++        lock (_gate)
++        {
++            if (original)
++            {
++                Directory.CreateDirectory(GamesDirectory);
++                RequirePlainDirectory(GamesDirectory);
++                File.WriteAllText(OriginalTextMarker(id), "");
++            }
++            else File.Delete(OriginalTextMarker(id));
++        }
++    }
++
++    private string OriginalTextMarker(string id) => Path.Combine(GamesDirectory, $".original-text-{id}");
++
++    public AndroidLibraryGame CommitImport(string stagingPath, CancellationToken cancellation = default)
++    {
++        lock (_gate)
++        {
++            string stage = CheckStagingPath(stagingPath);
++            RequirePlainDirectory(_incoming);
++            var game = Validate(stage, managed: true, cancellation);
++            string destination = Path.Combine(GamesDirectory, game.Id);
++            if (Path.Exists(destination))
++                throw new IOException($"{game.Id} 已安装。请先选择现有安装，或移除后重新导入。");
++            cancellation.ThrowIfCancellationRequested();
++            Directory.Move(stage, destination);
++            try
++            {
++                WriteActive(game with { Root = destination });
++            }
++            catch (Exception error) when (IsFileError(error))
++            {
++                try { Directory.Move(destination, stage); }
++                catch (Exception rollback) when (IsFileError(rollback))
++                {
++                    throw new IOException($"无法回收 {destination}，下次重扫可检查该安装。",
++                                          new AggregateException(error, rollback));
++                }
++                throw;
++            }
++            return game with { Root = destination };
++        }
++    }
++
++    public void DiscardImport(string stagingPath)
++    {
++        lock (_gate) DeleteStagingPath(CheckStagingPath(stagingPath));
++    }
++
++    // The host must stop any running session using this installation before calling Remove.
++    public string? Remove(string id)
++    {
++        if (!IsGameId(id)) throw new ArgumentException("游戏 ID 无效。", nameof(id));
++        lock (_gate)
++        {
++            string target = Path.Combine(GamesDirectory, id);
++            RequirePlainDirectory(GamesDirectory);
++            RequirePlainDirectory(target);
++            Directory.CreateDirectory(_incoming);
++            RequirePlainDirectory(_incoming);
++            string tombstone = NewImportPath();
++            (string? activeId, string? activeRoot) = ReadActive();
++            bool active = activeId == id && (activeRoot == null || activeRoot == target);
++            Directory.Move(target, tombstone);
++            try
++            {
++                if (active) File.Delete(_selection);
++            }
++            catch (Exception error) when (IsFileError(error))
++            {
++                try { Directory.Move(tombstone, target); }
++                catch (Exception rollback) when (IsFileError(rollback)) { throw new AggregateException(error, rollback); }
++                throw;
++            }
++            try { DeleteStagingPath(tombstone); }
++            catch (Exception error) when (IsFileError(error)) { return $"安装已移除，暂存清理将在下次启动重试。{error.Message}"; }
++            return null;
++        }
++    }
++
++    private static AndroidLibraryGame Validate(string path, bool managed, CancellationToken cancellation)
++    {
++        if (managed) RequirePlainDirectory(path);
++        string? reason = null;
++        UnsupportedGameException? unknown = null;
++        // Reuse the host's catalog, natural boot script and live base/append ALF range checks.
++        var install = AndroidGameLaunch.FindInstall([], new AndroidLaunchConfig(), [path],
++                                                   (_, status) => reason = status, cancellation,
++                                                   error => unknown = error);
++        if (install == null)
++            throw (Exception?)unknown ?? new InvalidDataException(reason ?? "未找到有效的 SYS4INI.BIN。");
++        var identity = new GameCatalogIdentity(install.Catalog.Magic, install.Catalog.Title);
++        var selected = GameProfileSelection.Resolve(install.Arguments, identity);
++        if (!selected.IdentityMatched || !IsGameId(selected.Profile.Id))
++            throw new InvalidDataException("游戏目录的标识无效。");
++        return new AndroidLibraryGame(selected.Profile.Id, install.Catalog.Title, install.Root, managed);
++    }
++
++    // The first line is the game id; the second, when present, the chosen install's folder.
++    private (string? Id, string? Root) ReadActive()
++    {
++        if (!File.Exists(_selection)) return (null, null);
++        string[] lines = File.ReadAllText(_selection).Split('\n', StringSplitOptions.TrimEntries);
++        if (!IsGameId(lines[0])) throw new InvalidDataException("游戏库的活动游戏记录无效。");
++        return (lines[0], lines.Length > 1 && lines[1].Length > 0 ? lines[1] : null);
++    }
++
++    private void WriteActive(AndroidLibraryGame game)
++    {
++        Directory.CreateDirectory(GamesDirectory);
++        RequirePlainDirectory(GamesDirectory);
++        string local = Path.Combine(GamesDirectory, $".active-{Guid.NewGuid():N}.tmp");
++        try
++        {
++            using (var output = new FileStream(local, FileMode.CreateNew, FileAccess.Write, FileShare.None))
++            {
++                output.Write(Encoding.UTF8.GetBytes($"{game.Id}\n{game.Root}\n"));
++                output.Flush(flushToDisk: true);
++            }
++            File.Move(local, _selection, overwrite: true);
++        }
++        finally
++        {
++            try { File.Delete(local); }
++            catch (Exception error) when (IsFileError(error)) { }
++        }
++    }
++
++    private string CheckStagingPath(string path)
++    {
++        string full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
++        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
++        if (!string.Equals(Path.GetDirectoryName(full), _incoming, comparison) || !IsOperationName(Path.GetFileName(full)))
++            throw new ArgumentException("暂存路径不属于游戏库。", nameof(path));
++        return full;
++    }
++
++    private void DeleteStagingPath(string path)
++    {
++        if (!Directory.Exists(path)) return;
++        RequirePlainDirectory(_incoming);
++        RequirePlainDirectory(path);
++        Directory.Delete(path, recursive: true);
++    }
++
++    private static void RequirePlainDirectory(string path)
++    {
++        if ((File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
++            throw new IOException($"目录不可用或为链接：{path}");
++    }
++
++    private static bool IsOperationName(string text) => text.Length == 32 && Guid.TryParseExact(text, "N", out _);
++    private static bool IsGameId(string text) => text.Length is > 0 and <= 64
++        && text.All(c => c is >= 'a' and <= 'z' or >= '0' and <= '9' or '-' or '_');
++
++    private static bool IsFileError(Exception error) =>
++        error is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException
++              or OverflowException or FormatException or IndexOutOfRangeException;
++}
+diff --git a/android/hosting/AndroidGlyphMetrics.cs b/android/hosting/AndroidGlyphMetrics.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb743277ef2cab7a0bb7a07b90dec55c47efa1fc
+--- /dev/null
++++ b/android/hosting/AndroidGlyphMetrics.cs
+@@ -0,0 +1,58 @@
++using Ome.Engine.Text;
++
++namespace Ome.Android.Hosting;
++
++/// <summary>
++/// Puts a portable glyph that kept its font file's own vertical metrics into the cell the game counts. The games ask
++/// for ＭＳ faces, whose cell is the requested height with the baseline at 220/256 of it. Noto Sans JP and the Android
++/// CJK fonts declare an ascent of 1.16 em and a line of 1.448 em; drawn with those, a glyph sits about a quarter of
++/// its height too low, and a text surface of the requested height cuts it off.
++/// </summary>
++public static class AndroidGlyphMetrics
++{
++    private const double MsAscent = 220.0 / 256;
++
++    /// <summary>Whether the glyph's metrics exceed any cell of <paramref name="pixelHeight"/>. A glyph drawn by a
++    /// font file's GDI rules has a cell of exactly that height.</summary>
++    public static bool ExceedsCell(int? ascent, int cellHeight, int pixelHeight)
++        => pixelHeight > 0 && (cellHeight > pixelHeight || ascent >= pixelHeight);
++
++    public static int Ascent(int pixelHeight) => (int)Math.Round(pixelHeight * MsAscent);
++
++    /// <summary>The glyph in a cell of <paramref name="pixelHeight"/>. Ink beyond the cell above or below the
++    /// baseline (an accent, a Latin descender) is compressed into it; the baseline stays put.</summary>
++    public static GlyphMask Fit(GlyphMask mask, int pixelHeight)
++    {
++        ArgumentNullException.ThrowIfNull(mask);
++        if (!ExceedsCell(mask.Ascent, mask.CellHeight, pixelHeight)) return mask;
++
++        int ascent = Ascent(pixelHeight), descent = pixelHeight - ascent;
++        int above = Math.Clamp(mask.OriginY, 0, mask.Height), below = mask.Height - above;
++        int fittedAbove = Math.Min(above, ascent), fittedBelow = Math.Min(below, descent);
++        int originY = mask.OriginY - (above - fittedAbove);
++        int height = fittedAbove + fittedBelow;
++        byte[] coverage = new byte[checked(mask.Width * height)];
++        ReadOnlySpan<byte> source = mask.Coverage.Span;
++        CopyRows(source, mask.Stride, 0, above, coverage, mask.Width, 0, fittedAbove);
++        CopyRows(source, mask.Stride, above, below, coverage, mask.Width, fittedAbove, fittedBelow);
++        return new GlyphMask(mask.Width, height, mask.Width, mask.OriginX, originY, mask.CellAdvanceX,
++                             mask.CellAdvanceY, mask.CellWidth, pixelHeight, coverage, ascent, mask.Monochrome);
++    }
++
++    // Keeps the strongest source row of each target row, so that thin strokes survive the compression.
++    private static void CopyRows(ReadOnlySpan<byte> source, int stride, int sourceTop, int sourceRows,
++                                 byte[] target, int width, int targetTop, int targetRows)
++    {
++        for (int row = 0; row < targetRows; row++)
++        {
++            int first = sourceTop + row * sourceRows / targetRows;
++            int end = sourceTop + (row + 1) * sourceRows / targetRows;
++            for (int from = first; from < end; from++)
++            for (int column = 0; column < width; column++)
++            {
++                int at = (targetTop + row) * width + column;
++                target[at] = Math.Max(target[at], source[from * stride + column]);
++            }
++        }
++    }
++}
+diff --git a/android/hosting/AndroidInputRouter.cs b/android/hosting/AndroidInputRouter.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..472e5f1a0d6981fef28c025d50bc783eb139ae1a
+--- /dev/null
++++ b/android/hosting/AndroidInputRouter.cs
+@@ -0,0 +1,117 @@
++namespace Ome.Engine.Hosting;
++
++internal readonly record struct AndroidPoint(int X, int Y);
++
++internal readonly record struct AndroidCanvasRect(double X, double Y, double Width, double Height,
++                                                  int LogicalWidth, int LogicalHeight)
++{
++    public static AndroidCanvasRect Fit(double width, double height, int logicalWidth, int logicalHeight)
++    {
++        if (width <= 0 || height <= 0 || logicalWidth <= 0 || logicalHeight <= 0) return default;
++        double scale = Math.Min(width / logicalWidth, height / logicalHeight);
++        double fittedWidth = logicalWidth * scale;
++        double fittedHeight = logicalHeight * scale;
++        return new((width - fittedWidth) / 2, (height - fittedHeight) / 2,
++                   fittedWidth, fittedHeight, logicalWidth, logicalHeight);
++    }
++
++    public bool TryMap(double x, double y, out AndroidPoint point)
++    {
++        double localX = x - X, localY = y - Y;
++        if (!(localX >= 0 && localY >= 0 && localX < Width && localY < Height))
++        {
++            point = default;
++            return false;
++        }
++        point = new(Math.Min(LogicalWidth - 1, (int)(localX * LogicalWidth / Width)),
++                    Math.Min(LogicalHeight - 1, (int)(localY * LogicalHeight / Height)));
++        return true;
++    }
++}
++
++/// <summary>One primary touch, with ordered edges even when successive taps arrive inside one hold interval.</summary>
++internal sealed class AndroidInputRouter(Action<bool, AndroidPoint> button, Action<AndroidPoint> move,
++                                         Action clearPointer)
++{
++    public const ulong MinimumHoldMs = 48;
++    private enum Edge { Down, Move, Up }
++    private readonly Queue<(Edge Edge, AndroidPoint Point)> _edges = new();
++    private int? _finger;
++    private bool _pressed;
++    private ulong _downAt;
++
++    public bool Press(int finger, AndroidPoint? point, ulong now)
++    {
++        if (_finger != null || point is not { } inside) return false;
++        _finger = finger;
++        _edges.Enqueue((Edge.Down, inside));
++        Tick(now);
++        return true;
++    }
++
++    public void Drag(int finger, AndroidPoint? point, ulong now)
++    {
++        if (_finger != finger || point is not { } inside) return;
++        _edges.Enqueue((Edge.Move, inside));
++        Tick(now);
++    }
++
++    public void Release(int finger, AndroidPoint? point, ulong now)
++    {
++        if (_finger != finger) return;
++        _finger = null;
++        if (point is not { } inside)
++        {
++            Cancel();
++            return;
++        }
++        _edges.Enqueue((Edge.Up, inside));
++        Tick(now);
++    }
++
++    public void Tick(ulong now)
++    {
++        while (_edges.TryPeek(out var next))
++        {
++            if (next.Edge == Edge.Up && now - _downAt < MinimumHoldMs) break;
++            _edges.Dequeue();
++            switch (next.Edge)
++            {
++                case Edge.Down:
++                    _downAt = now;
++                    _pressed = true;
++                    button(true, next.Point);
++                    break;
++                case Edge.Move:
++                    move(next.Point);
++                    break;
++                case Edge.Up:
++                    _pressed = false;
++                    button(false, next.Point);
++                    // Separate the up and the next down by a service turn so polling games see both taps.
++                    return;
++            }
++        }
++    }
++
++    public void Cancel(int finger)
++    {
++        if (_finger == finger) Cancel();
++    }
++
++    public void Cancel()
++    {
++        _finger = null;
++        _edges.Clear();
++        if (!_pressed) return;
++        _pressed = false;
++        clearPointer();
++    }
++
++    public void Reset()
++    {
++        _finger = null;
++        _edges.Clear();
++        _pressed = false;
++    }
++}
+diff --git a/android/hosting/AndroidSaveArchive.cs b/android/hosting/AndroidSaveArchive.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b5f4a26795ae7c5919f2667bc8428970a7685ec1
+--- /dev/null
++++ b/android/hosting/AndroidSaveArchive.cs
+@@ -0,0 +1,149 @@
++using System.Globalization;
++using System.IO.Compression;
++using System.Security.Cryptography;
++using System.Text;
++
++namespace Ome.Android.Hosting;
++
++/// <summary>Packs a completed P2-A snapshot and validates incoming backups without extracting them.</summary>
++public static class AndroidSaveArchive
++{
++    public const string ManifestName = AndroidSaveRecovery.VersionManifestFileName;
++    private const string GameName = "ome-game.txt";
++    private const string Header = AndroidSaveRecovery.ManifestHeader;
++    private const int MaxManifestBytes = 1024 * 1024;
++    private const long MaxBytes = 1024L * 1024 * 1024;
++
++    public static void Create(string checkpoint, string gameId, string destination,
++                              CancellationToken cancellation = default)
++    {
++        ArgumentException.ThrowIfNullOrWhiteSpace(gameId);
++        if (gameId.Length > 64 || !gameId.All(c => c is >= 'a' and <= 'z' or >= '0' and <= '9' or '-' or '_'))
++            throw new ArgumentException("游戏 ID 无效。", nameof(gameId));
++        string manifest = Path.Combine(checkpoint, ManifestName);
++        using var manifestStream = File.OpenRead(manifest);
++        var entries = ReadManifest(manifestStream, manifestStream.Length);
++        manifestStream.Position = 0;
++        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
++        using var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None);
++        using (var zip = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true))
++        {
++            using (var game = new StreamWriter(zip.CreateEntry(GameName).Open(), new UTF8Encoding(false)))
++                game.Write(gameId + "\n");
++            using (Stream contents = zip.CreateEntry(ManifestName).Open())
++                manifestStream.CopyTo(contents);
++            foreach (var (name, record) in entries)
++            {
++                cancellation.ThrowIfCancellationRequested();
++                using var source = File.OpenRead(Path.Combine(checkpoint, name));
++                using var to = zip.CreateEntry(name, CompressionLevel.Fastest).Open();
++                VerifyPayload(source, source.Length, record, name, cancellation, to);
++            }
++        }
++        if (output.Length > MaxBytes) throw new InvalidDataException("存档 ZIP 超过 1 GiB。");
++        output.Flush(flushToDisk: true);
++    }
++
++    public static string Validate(string archivePath, CancellationToken cancellation = default)
++        => ReadArchive(archivePath, cancellation);
++
++    internal static void StageRestore(string archivePath, string gameId, string staging)
++        => ReadArchive(archivePath, default, gameId, staging);
++
++    private static string ReadArchive(string archivePath, CancellationToken cancellation,
++                                      string? expectedGame = null, string? staging = null)
++    {
++        using var file = File.OpenRead(archivePath);
++        if (file.Length > MaxBytes) throw new InvalidDataException("存档 ZIP 超过 1 GiB。");
++        using var zip = new ZipArchive(file, ZipArchiveMode.Read);
++        var members = new Dictionary<string, ZipArchiveEntry>(StringComparer.Ordinal);
++        foreach (var entry in zip.Entries)
++        {
++            cancellation.ThrowIfCancellationRequested();
++            if (!members.TryAdd(entry.FullName, entry)) throw new InvalidDataException("存档 ZIP 包含重复条目。");
++        }
++        if (!members.Remove(ManifestName, out var manifest) || !members.Remove(GameName, out var identity))
++            throw new InvalidDataException("存档 ZIP 缺少清单或游戏标识。");
++        using var manifestStream = ReadSmallEntry(manifest, MaxManifestBytes);
++        var entries = ReadManifest(manifestStream, manifest.Length);
++        if (entries.Count != members.Count) throw new InvalidDataException("存档内容与清单不一致。");
++        using var gameStream = ReadSmallEntry(identity, 80);
++        using var game = new StreamReader(gameStream, Encoding.UTF8);
++        string gameId = game.ReadToEnd().Trim();
++        if (gameId.Length is <= 0 or > 64 || !gameId.All(c => c is >= 'a' and <= 'z' or >= '0' and <= '9' or '-' or '_'))
++            throw new InvalidDataException("存档游戏标识无效。");
++        if (expectedGame != null && gameId != expectedGame)
++            throw new InvalidDataException($"此备份属于 {gameId}，当前游戏为 {expectedGame}。");
++        var verified = new StringBuilder().Append(Header).Append('\n');
++        foreach (var (name, record) in entries)
++        {
++            if (!members.TryGetValue(name, out var entry))
++                throw new InvalidDataException($"存档缺少 {name}。");
++            using var source = entry.Open();
++            using FileStream? target = staging == null ? null
++                : new FileStream(Path.Combine(staging, name), FileMode.CreateNew, FileAccess.Write, FileShare.None);
++            VerifyPayload(source, entry.Length, record, name, cancellation, target);
++            target?.Flush(flushToDisk: true);
++            verified.Append(record.Hash.ToLowerInvariant()).Append('\t')
++                    .Append(record.Length.ToString(CultureInfo.InvariantCulture)).Append('\t').Append(name).Append('\n');
++        }
++        if (staging != null)
++            AndroidSaveRecovery.WriteThrough(Path.Combine(staging, ManifestName), Encoding.UTF8.GetBytes(verified.ToString()));
++        return gameId;
++    }
++
++    private static MemoryStream ReadSmallEntry(ZipArchiveEntry entry, int limit)
++    {
++        if (entry.Length <= 0 || entry.Length > limit)
++            throw new InvalidDataException($"存档 ZIP 条目大小无效：{entry.FullName}。");
++        byte[] bytes = new byte[checked((int)entry.Length)];
++        using var input = entry.Open();
++        input.ReadExactly(bytes);
++        if (input.ReadByte() != -1) throw new InvalidDataException($"存档 ZIP 条目长度不符：{entry.FullName}。");
++        return new MemoryStream(bytes, writable: false);
++    }
++
++    private static Dictionary<string, SaveEntry> ReadManifest(Stream stream, long length)
++    {
++        if (length is <= 0 or > MaxManifestBytes) throw new InvalidDataException("存档清单大小无效。");
++        using var reader = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
++        if (reader.ReadLine() != Header) throw new InvalidDataException("存档清单版本不受支持。");
++        var entries = new Dictionary<string, SaveEntry>(StringComparer.OrdinalIgnoreCase);
++        long total = 0;
++        while (reader.ReadLine() is { } row)
++        {
++            string[] parts = row.Split('\t');
++            if (parts.Length != 3 || parts[0].Length != 64 || !parts[0].All(Uri.IsHexDigit)
++                || !long.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out long bytes)
++                || bytes > MaxBytes - total || !AndroidSaveRecovery.IsCapturedFileName(parts[2])
++                || !entries.TryAdd(parts[2], new SaveEntry(bytes, parts[0])))
++                throw new InvalidDataException("存档清单存在无效或重复条目。");
++            total += bytes;
++        }
++        if (entries.Count == 0) throw new InvalidDataException("存档清单没有文件。");
++        return entries;
++    }
++
++    private static void VerifyPayload(Stream source, long length, SaveEntry record, string name,
++                                      CancellationToken cancellation, Stream? destination = null)
++    {
++        if (length != record.Length) throw new InvalidDataException($"{name} 与清单中的长度不符。");
++        byte[] buffer = new byte[64 * 1024];
++        long remaining = length;
++        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
++        int count;
++        while ((count = source.Read(buffer)) != 0)
++        {
++            cancellation.ThrowIfCancellationRequested();
++            if (count > remaining) throw new InvalidDataException($"{name} 的流长度超出清单。");
++            remaining -= count;
++            hash.AppendData(buffer, 0, count);
++            destination?.Write(buffer, 0, count);
++        }
++        if (remaining != 0 || !record.Hash.Equals(Convert.ToHexString(hash.GetHashAndReset()),
++                                                   StringComparison.OrdinalIgnoreCase))
++            throw new InvalidDataException($"{name} 的内容校验失败。");
++    }
++
++    private sealed record SaveEntry(long Length, string Hash);
++}
+diff --git a/android/hosting/AndroidSaveRecovery.Archive.cs b/android/hosting/AndroidSaveRecovery.Archive.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..bb41af68f984c0ee03e1e11ec57632a5f1cc0551
+--- /dev/null
++++ b/android/hosting/AndroidSaveRecovery.Archive.cs
+@@ -0,0 +1,103 @@
++namespace Ome.Android.Hosting;
++
++internal sealed partial class AndroidSaveRecovery
++{
++    private string PendingArchive => Path.Combine(Path.GetDirectoryName(_stagingRoot)!, "pending-archive");
++    internal bool HasPendingArchiveRestore => Directory.Exists(PendingArchive);
++
++    // The caller owns the profile run lock and has reached a VM boundary. A validated archive is
++    // published on the save volume as a replayable transaction before touching the live save set.
++    internal void RestoreArchive(string archivePath, string gameId)
++    {
++        if (HasPendingArchiveRestore) throw new IOException("上一次存档恢复尚未完成。");
++        string staging = Path.Combine(_stagingRoot, NewVersionName());
++        Directory.CreateDirectory(staging);
++        try
++        {
++            AndroidSaveArchive.StageRestore(archivePath, gameId, staging);
++            Snapshot snapshot = ReadArchiveSnapshot(staging);
++            CheckRestoreTargets(snapshot);
++            CaptureCheckpoint(requireReadableFiles: true);
++            Directory.Move(staging, PendingArchive);
++            CompleteArchiveRestore();
++        }
++        finally
++        {
++            TryDeleteDirectory(staging);
++        }
++    }
++
++    private void CompleteArchiveRestore()
++    {
++        Snapshot snapshot = ReadArchiveSnapshot(PendingArchive);
++        CheckRestoreTargets(snapshot);
++        var numbers = snapshot.Manifest.Keys.Where(name => HasNumberedSuffix(name, ".DAT")).ToArray();
++        foreach (string name in snapshot.Manifest.Keys)
++        {
++            if (HasNumberedSuffix(name, ".DAT") || IsNumberedCompanion(name)) continue;
++            RestoreArchiveFile(snapshot, name);
++        }
++        foreach (string data in numbers)
++        {
++            string stem = Path.GetFileNameWithoutExtension(data);
++            foreach (string suffix in NumberedCompanionSuffixes)
++            {
++                string name = stem + suffix;
++                if (snapshot.Manifest.ContainsKey(name)) RestoreArchiveFile(snapshot, name);
++                else File.Delete(Path.Combine(_directory, name));
++            }
++            RestoreArchiveFile(snapshot, data);
++        }
++        if (CaptureCheckpoint(requireReadableFiles: true) == null)
++            throw new IOException("无法为恢复后的存档建立检查点。");
++
++        // Retire the transaction with a rename. A kill during cleanup can only leave ordinary staging files.
++        string completed = Path.Combine(_stagingRoot, NewVersionName());
++        Directory.Move(PendingArchive, completed);
++        TryDeleteDirectory(completed);
++        _log("save-recovery: restored save ZIP and refreshed the checkpoint.");
++    }
++
++    private Snapshot ReadArchiveSnapshot(string directory)
++    {
++        var manifest = ReadManifest(directory) ?? throw new InvalidDataException("存档恢复清单无效。");
++        var snapshot = new Snapshot(Path.GetFileName(directory), directory, manifest);
++        if (!ValidateSnapshot(snapshot, requireNumberedPayload: true) || manifest.Keys.All(IsNumberedCompanion))
++            throw new InvalidDataException("存档备份损坏，或无法由当前游戏读取。");
++        return snapshot;
++    }
++
++    private void CheckRestoreTargets(Snapshot snapshot)
++    {
++        foreach (string name in snapshot.Manifest.Keys)
++        {
++            if (IsNumberedCompanion(name)) continue;
++            RequireFileOrMissing(Path.Combine(_directory, name));
++            if (!HasNumberedSuffix(name, ".DAT")) continue;
++            string stem = Path.GetFileNameWithoutExtension(name);
++            foreach (string suffix in NumberedCompanionSuffixes)
++                RequireFileOrMissing(Path.Combine(_directory, stem + suffix));
++        }
++    }
++
++    private static void RequireFileOrMissing(string path)
++    {
++        try
++        {
++            if ((File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
++                throw new IOException($"无法安全替换存档路径 {path}。");
++        }
++        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
++    }
++
++    private void RestoreArchiveFile(Snapshot snapshot, string name)
++    {
++        byte[] bytes = File.ReadAllBytes(Path.Combine(snapshot.Directory, name));
++        if (!MatchesManifest(bytes, snapshot.Manifest[name]))
++            throw new InvalidDataException($"存档备份在恢复期间发生变化：{name}。");
++        WriteReplacing(Path.Combine(_directory, name), bytes);
++    }
++
++    private static bool IsNumberedCompanion(string name)
++        => NumberedCompanionSuffixes.Any(suffix => HasNumberedSuffix(name, suffix));
++}
+diff --git a/android/hosting/AndroidSaveRecovery.cs b/android/hosting/AndroidSaveRecovery.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a80e96818eed6f6a6a1005d58a95555bbb4990ae
+--- /dev/null
++++ b/android/hosting/AndroidSaveRecovery.cs
+@@ -0,0 +1,679 @@
++using System.Diagnostics.CodeAnalysis;
++using System.Globalization;
++using System.Security.Cryptography;
++using System.Text;
++using Ome.Engine.Persistence;
++
++namespace Ome.Android.Hosting;
++
++/// <summary>
++/// Android's save-file repair and rollback shelter (docs/backlog.md's "survive a kill mid-write" concern for a phone
++/// that can be killed at any moment). Each <see cref="Checkpoint"/> stages the native profile files in a unique
++/// directory, writes a checksum manifest, and only then renames the directory into the version store, so a capture
++/// interrupted at any point leaves no half snapshot and the last complete one untouched. <see cref="Recover"/> repairs
++/// a corrupt or missing primary from the native backup first (native AGE's own SAVE.BAK/RT.BAK), and only then from the
++/// newest snapshot whose whole file set still matches its manifest and every file still decodes with the profile's
++/// identity: the file set is validated before any of it is used, and a restore is written through a flushed sibling and
++/// moved into place so a crash during the restore leaves the previous primary. Corrupt files are isolated under a
++/// unique <c>.unreadable-</c> name rather than deleted, and old versions are pruned to a small bound. Manifest and
++/// version names never touch the native save formats; AGE itself reads none of this.
++/// </summary>
++internal sealed partial class AndroidSaveRecovery
++{
++    /// <summary>Complete versions kept. A capture beyond this prunes the oldest; the newest is never pruned.</summary>
++    internal const int RetainedVersionCount = 5;
++
++    internal const string RecoveryDirectoryName = ".ome-recovery";
++    internal const string VersionManifestFileName = "manifest.txt";
++    internal const string IsolatedMarker = ".unreadable-";
++    internal const string ManifestHeader = "OME-ANDROID-SAVE-SNAPSHOT 1";
++    private static readonly string[] NumberedCompanionSuffixes = [".STH", ".mods.toml", ".modstate.json"];
++
++    private readonly string _directory;
++    private readonly NativeSaveIdentity _identity;
++    private readonly Action<string> _log;
++    private readonly string _versionsRoot;
++    private readonly string _stagingRoot;
++    private long _lastVersionTicks;
++
++    public AndroidSaveRecovery(string saveDirectory, NativeSaveIdentity identity, Action<string> log)
++    {
++        ArgumentException.ThrowIfNullOrWhiteSpace(saveDirectory);
++        _directory = Path.GetFullPath(saveDirectory);
++        _identity = identity ?? throw new ArgumentNullException(nameof(identity));
++        _log = log ?? throw new ArgumentNullException(nameof(log));
++        string recoveryRoot = Path.Combine(_directory, RecoveryDirectoryName);
++        _versionsRoot = Path.Combine(recoveryRoot, "versions");
++        _stagingRoot = Path.Combine(recoveryRoot, "staging");
++    }
++
++    /// <summary>
++    /// Repair the profile: keep every primary that still validates, restore a corrupt or missing one from its native
++    /// backup before any snapshot (<see cref="DirectoryNativeDatStore.SharedBackupFileName"/> is AGE's own previous
++    /// write), and otherwise from the newest complete snapshot. Numbered saves are repaired the same way, except that
++    /// they have no native backup; a thumbnail is only replaced when a snapshot has a readable one. The source of every
++    /// file this touched is logged.
++    /// </summary>
++    public void Recover()
++    {
++        if (HasPendingArchiveRestore) CompleteArchiveRestore();
++        DiscardStagingLeftovers();
++        IReadOnlyList<Snapshot> snapshots = ReadSnapshots();
++        RecoverProfileFile(NativeProfileFile.Shared, snapshots);
++        RecoverProfileFile(NativeProfileFile.ReadText, snapshots);
++        RecoverNumberedSaves(snapshots);
++        PruneVersions();
++    }
++
++    /// <summary>
++    /// Capture the save files as a new version: every file is copied and hashed into a unique staging directory, the
++    /// manifest is written and flushed, and only then is the directory renamed into the version store. A capture that
++    /// fails (unreadable source, unwritable store, a file that does not validate) leaves no trace and keeps the last
++    /// complete snapshot; it never throws at the caller, since a save must not fail because a shelter could not be
++    /// written.
++    /// </summary>
++    public void Checkpoint() => CaptureCheckpoint();
++
++    internal string? CaptureCheckpoint(bool requireReadableFiles = false)
++    {
++        string version = NewVersionName();
++        string staging = Path.Combine(_stagingRoot, version);
++        try
++        {
++            Directory.CreateDirectory(_versionsRoot);
++            Directory.CreateDirectory(staging);
++            var manifest = new StringBuilder().Append(ManifestHeader).Append('\n');
++            int captured = 0;
++            foreach (string path in EnumerateCaptureCandidates(requireReadableFiles))
++            {
++                string name = Path.GetFileName(path);
++                byte[] bytes;
++                try
++                {
++                    bytes = File.ReadAllBytes(path);
++                }
++                catch (Exception error) when (!requireReadableFiles && IsFileError(error))
++                {
++                    _log($"save-recovery: checkpoint skipped {name}: {error.Message}");
++                    continue;
++                }
++
++                if (TryValidate(name, bytes, out string? invalid) is false)
++                {
++                    _log($"save-recovery: checkpoint skipped {name}: {invalid}");
++                    continue;
++                }
++
++                WriteThrough(Path.Combine(staging, name), bytes);
++                manifest.Append(Convert.ToHexStringLower(SHA256.HashData(bytes)))
++                        .Append('\t').Append(bytes.Length.ToString(CultureInfo.InvariantCulture))
++                        .Append('\t').Append(name).Append('\n');
++                captured++;
++            }
++
++            if (captured == 0)
++            {
++                TryDeleteDirectory(staging);
++                _log("save-recovery: checkpoint found no valid save files to capture.");
++                return null;
++            }
++
++            WriteThrough(Path.Combine(staging, VersionManifestFileName), Encoding.UTF8.GetBytes(manifest.ToString()));
++            string published = Path.Combine(_versionsRoot, version);
++            Directory.Move(staging, published);
++            _log($"save-recovery: checkpoint {version} captured {captured} file(s).");
++            PruneVersions();
++            return published;
++        }
++        catch (Exception error) when (IsFileError(error))
++        {
++            TryDeleteDirectory(staging);
++            if (requireReadableFiles) throw;
++            _log($"save-recovery: checkpoint failed, the last complete snapshot is kept: {error.Message}");
++            return null;
++        }
++    }
++
++    /// <summary>
++    /// Move a profile file set that failed to load out of the way under names no earlier isolation used, so the next
++    /// save cannot overwrite it. Returns the names the files now have, or none when there was nothing to move.
++    /// </summary>
++    public IReadOnlyList<string> SetAsideUnreadable(NativeProfileFile file)
++    {
++        var moved = new List<string>();
++        foreach (string name in ProfileFileNames(file))
++        {
++            string path = Path.Combine(_directory, name);
++            if (!File.Exists(path)) continue;
++            string? isolated = TryIsolate(path);
++            if (isolated != null) moved.Add(isolated);
++        }
++        return moved;
++    }
++
++    private void RecoverProfileFile(NativeProfileFile file, IReadOnlyList<Snapshot> snapshots)
++    {
++        (string primaryName, string backupName) = file == NativeProfileFile.Shared
++            ? (DirectoryNativeDatStore.SharedFileName, DirectoryNativeDatStore.SharedBackupFileName)
++            : (DirectoryNativeDatStore.ReadTextFileName, DirectoryNativeDatStore.ReadTextBackupFileName);
++        string primary = Path.Combine(_directory, primaryName);
++        string backup = Path.Combine(_directory, backupName);
++
++        bool primaryPresent = File.Exists(primary);
++        if (primaryPresent && TryReadValid(primaryName, primary))
++        {
++            _log($"save-recovery: {primaryName} validated and is kept.");
++            return;
++        }
++
++        byte[]? source = null;
++        string sourceName = "none";
++        if (File.Exists(backup) && TryReadValid(backupName, backup, out byte[] backupBytes))
++        {
++            source = backupBytes;
++            sourceName = backupName;
++        }
++        else if (FindSnapshotFile(snapshots, primaryName, out byte[] snapshotBytes, out Snapshot? snapshot))
++        {
++            source = snapshotBytes;
++            sourceName = $"{snapshot.Name}/{primaryName}";
++        }
++
++        string? isolated = primaryPresent ? TryIsolate(primary, keepOriginal: source != null) : null;
++        string detail = isolated == null ? "" : $" (unreadable copy kept as {isolated})";
++        if (source == null)
++        {
++            _log(primaryPresent
++                ? $"save-recovery: {primaryName} is unreadable and no valid backup or snapshot exists{detail}."
++                : $"save-recovery: {primaryName} is missing and no valid backup or snapshot exists.");
++            return;
++        }
++
++        try
++        {
++            WriteReplacing(primary, source);
++            _log($"save-recovery: restored {primaryName} from {sourceName}{detail}.");
++        }
++        catch (Exception error) when (IsFileError(error))
++        {
++            _log($"save-recovery: restoring {primaryName} from {sourceName} failed: {error.Message}{detail}");
++        }
++    }
++
++    private void RecoverNumberedSaves(IReadOnlyList<Snapshot> snapshots)
++    {
++        if (!Directory.Exists(_directory)) return;
++        string[] paths;
++        try
++        {
++            paths = Directory.GetFiles(_directory, "*", SearchOption.TopDirectoryOnly);
++        }
++        catch (Exception error) when (IsFileError(error))
++        {
++            _log($"save-recovery: cannot list the save directory: {error.Message}");
++            return;
++        }
++
++        // Native numbered writes replace the existing file in one move. A missing slot may be an intentional delete.
++        Array.Sort(paths, StringComparer.Ordinal);
++        foreach (string path in paths)
++        {
++            string name = Path.GetFileName(path);
++            if (!IsNumberedFileName(name)) continue;
++            if (!File.Exists(path)) continue;
++            if (TryReadValid(name, path)) continue;
++
++            if (FindSnapshotFile(snapshots, name, out byte[] source, out Snapshot? snapshot))
++            {
++                string? isolated = TryIsolate(path, keepOriginal: true);
++                try
++                {
++                    if (name.EndsWith(".DAT", StringComparison.Ordinal))
++                        RestoreNumberedCompanions(snapshot, Path.GetFileNameWithoutExtension(name));
++                    WriteReplacing(path, source);
++                    _log($"save-recovery: restored {name} from {snapshot.Name}/{name}"
++                         + (isolated == null ? "." : $" (unreadable copy kept as {isolated})."));
++                }
++                catch (Exception error) when (IsFileError(error))
++                {
++                    _log($"save-recovery: restoring {name} from {snapshot.Name} failed: {error.Message}");
++                }
++                continue;
++            }
++
++            string? setAside = TryIsolate(path);
++            _log($"save-recovery: {name} is unreadable and no snapshot has it"
++                 + (setAside == null ? "." : $" (kept as {setAside})."));
++        }
++    }
++
++    private void RestoreNumberedCompanions(Snapshot snapshot, string stem)
++    {
++        // Replace companions before publishing the recovered DAT. A kill during repair leaves the DAT eligible for retry.
++        foreach (string suffix in NumberedCompanionSuffixes)
++        {
++            string name = stem + suffix;
++            string path = Path.Combine(_directory, name);
++            if (snapshot.Manifest.TryGetValue(name, out ManifestEntry? entry))
++            {
++                byte[] source = File.ReadAllBytes(Path.Combine(snapshot.Directory, name));
++                if (!MatchesManifest(source, entry))
++                    throw new IOException($"Snapshot companion {name} changed during recovery.");
++                WriteReplacing(path, source);
++            }
++            else if (File.Exists(path) && TryIsolate(path) == null)
++            {
++                throw new IOException($"Cannot set aside unmatched companion {name}.");
++            }
++        }
++    }
++
++    /// <summary>The newest snapshot that holds <paramref name="name"/>, whose whole file set validates, and whose own
++    /// copy of the file still decodes: a snapshot is validated before any of it is used.</summary>
++    private bool FindSnapshotFile(
++        IReadOnlyList<Snapshot> snapshots, string name, out byte[] bytes,
++        [NotNullWhen(true)] out Snapshot? version)
++    {
++        bytes = [];
++        version = null;
++        string? dataName = HasNumberedSuffix(name, ".STH") ? Path.ChangeExtension(name, ".DAT") : null;
++        byte[] currentData = [];
++        if (dataName != null && !TryReadValid(dataName, Path.Combine(_directory, dataName), out currentData))
++            return false;
++        foreach (Snapshot snapshot in snapshots)
++        {
++            if (!snapshot.Manifest.TryGetValue(name, out ManifestEntry? entry)) continue;
++            if (dataName != null && (!snapshot.Manifest.TryGetValue(dataName, out ManifestEntry? dataEntry)
++                || !MatchesManifest(currentData, dataEntry))) continue;
++            if (!ValidateSnapshot(snapshot)) continue;
++            string path = Path.Combine(snapshot.Directory, name);
++            try
++            {
++                byte[] source = File.ReadAllBytes(path);
++                if (!MatchesManifest(source, entry)) continue;
++                bytes = source;
++                version = snapshot;
++                return true;
++            }
++            catch (Exception error) when (IsFileError(error))
++            {
++                _log($"save-recovery: snapshot {snapshot.Name} cannot be read: {error.Message}");
++            }
++        }
++        return false;
++    }
++
++    private static bool MatchesManifest(ReadOnlySpan<byte> bytes, ManifestEntry entry)
++        => bytes.Length == entry.Length
++            && string.Equals(Convert.ToHexStringLower(SHA256.HashData(bytes)), entry.Sha256, StringComparison.Ordinal);
++
++    /// <summary>Every file of the version agrees with its manifest entry and still validates for this identity.</summary>
++    private bool ValidateSnapshot(Snapshot snapshot, bool requireNumberedPayload = false)
++    {
++        if (snapshot.Validated is { } known) return known;
++        bool valid = true;
++        foreach ((string name, ManifestEntry entry) in snapshot.Manifest)
++        {
++            string path = Path.Combine(snapshot.Directory, name);
++            try
++            {
++                byte[] bytes = File.ReadAllBytes(path);
++                if (!MatchesManifest(bytes, entry) || !TryValidate(name, bytes, out _, requireNumberedPayload))
++                {
++                    _log($"save-recovery: snapshot {snapshot.Name} is incomplete or damaged at {name}; not used.");
++                    valid = false;
++                    break;
++                }
++            }
++            catch (Exception error) when (IsFileError(error))
++            {
++                _log($"save-recovery: snapshot {snapshot.Name} cannot be read at {name}: {error.Message}");
++                valid = false;
++                break;
++            }
++        }
++        snapshot.Validated = valid;
++        return valid;
++    }
++
++    /// <summary>Complete versions, newest first. A version whose manifest cannot be read or names no file is dropped:
++    /// the staged rename means it can only be a leftover.</summary>
++    private IReadOnlyList<Snapshot> ReadSnapshots()
++    {
++        if (!Directory.Exists(_versionsRoot)) return [];
++        string[] directories;
++        try
++        {
++            directories = Directory.GetDirectories(_versionsRoot);
++        }
++        catch (Exception error) when (IsFileError(error))
++        {
++            _log($"save-recovery: cannot list snapshots: {error.Message}");
++            return [];
++        }
++
++        Array.Sort(directories, StringComparer.Ordinal);
++        var snapshots = new List<Snapshot>();
++        for (int i = directories.Length - 1; i >= 0; i--)
++        {
++            string directory = directories[i];
++            Dictionary<string, ManifestEntry>? manifest = ReadManifest(directory);
++            if (manifest == null)
++            {
++                _log($"save-recovery: dropping incomplete snapshot {Path.GetFileName(directory)}.");
++                TryDeleteDirectory(directory);
++                continue;
++            }
++            snapshots.Add(new Snapshot(Path.GetFileName(directory), directory, manifest));
++        }
++        return snapshots;
++    }
++
++    /// <summary>Keep the newest <see cref="RetainedVersionCount"/> complete versions and drop the rest.</summary>
++    private void PruneVersions()
++    {
++        if (!Directory.Exists(_versionsRoot)) return;
++        try
++        {
++            string[] directories = Directory.GetDirectories(_versionsRoot);
++            if (directories.Length <= RetainedVersionCount) return;
++            Array.Sort(directories, StringComparer.Ordinal);
++            int kept = 0;
++            for (int i = directories.Length - 1; i >= 0; i--)
++            {
++                string directory = directories[i];
++                if (kept < RetainedVersionCount && ReadManifest(directory) is { } manifest
++                    && ValidateSnapshot(new Snapshot(Path.GetFileName(directory), directory, manifest)))
++                {
++                    kept++;
++                    continue;
++                }
++                if (TryDeleteDirectory(directory))
++                    _log($"save-recovery: pruned snapshot {Path.GetFileName(directory)}.");
++            }
++        }
++        catch (Exception error) when (IsFileError(error))
++        {
++            _log($"save-recovery: pruning snapshots failed: {error.Message}");
++        }
++    }
++
++    /// <summary><c>sha256 \t length \t name</c> per file under a header line, or null when the file is missing, empty
++    /// or unparsable.</summary>
++    private Dictionary<string, ManifestEntry>? ReadManifest(string directory)
++    {
++        string path = Path.Combine(directory, VersionManifestFileName);
++        string[] lines;
++        try
++        {
++            if (!File.Exists(path)) return null;
++            lines = File.ReadAllLines(path, Encoding.UTF8);
++        }
++        catch (Exception error) when (IsFileError(error))
++        {
++            _log($"save-recovery: cannot read {path}: {error.Message}");
++            return null;
++        }
++
++        if (lines.Length < 2 || !string.Equals(lines[0], ManifestHeader, StringComparison.Ordinal)) return null;
++        var manifest = new Dictionary<string, ManifestEntry>(StringComparer.Ordinal);
++        for (int i = 1; i < lines.Length; i++)
++        {
++            string[] fields = lines[i].Split('\t');
++            if (fields.Length != 3
++                || fields[0].Length != 64
++                || !long.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out long length)
++                || !IsCapturedFileName(fields[2])
++                || !manifest.TryAdd(fields[2], new ManifestEntry(fields[0], length)))
++                return null;
++        }
++        return manifest.Count == 0 ? null : manifest;
++    }
++
++    private IEnumerable<string> EnumerateCaptureCandidates(bool requireReadableFiles)
++    {
++        if (!Directory.Exists(_directory)) return [];
++        string[] paths;
++        try
++        {
++            paths = Directory.GetFiles(_directory, "*", SearchOption.TopDirectoryOnly);
++        }
++        catch (Exception error) when (!requireReadableFiles && IsFileError(error))
++        {
++            _log($"save-recovery: cannot list the save directory: {error.Message}");
++            return [];
++        }
++
++        var candidates = new List<string>(paths.Length);
++        foreach (string path in paths)
++        {
++            if (IsCapturedFileName(Path.GetFileName(path))) candidates.Add(path);
++        }
++        candidates.Sort(StringComparer.Ordinal);
++        return candidates;
++    }
++
++    /// <summary>SAVE.DAT, SAVE.BAK, RT.DAT, RT.BAK, the numbered SAVE##.DAT/.STH and their text sidecars: the native
++    /// save set and nothing else (<c>$$SAVE.DAT</c>'s in-flight temporaries, isolated files and settings are skipped).</summary>
++    internal static bool IsCapturedFileName(string name)
++        => name is DirectoryNativeDatStore.SharedFileName or DirectoryNativeDatStore.SharedBackupFileName
++            or DirectoryNativeDatStore.ReadTextFileName or DirectoryNativeDatStore.ReadTextBackupFileName
++            || HasNumberedSuffix(name, ".DAT")
++            || NumberedCompanionSuffixes.Any(suffix => HasNumberedSuffix(name, suffix));
++
++    /// <summary><c>SAVE##.DAT</c> and <c>SAVE##.STH</c>, saving SAVE.DAT/SAVE.BAK themselves.</summary>
++    private static bool IsNumberedFileName(string name)
++        => HasNumberedSuffix(name, ".DAT") || HasNumberedSuffix(name, ".STH");
++
++    private static bool HasNumberedSuffix(string name, string suffix)
++    {
++        if (!name.StartsWith("SAVE", StringComparison.Ordinal)
++            || !name.EndsWith(suffix, StringComparison.Ordinal)
++            || name.Length < 6 + suffix.Length) return false;
++        ReadOnlySpan<char> slotText = name.AsSpan(4, name.Length - 4 - suffix.Length);
++        return int.TryParse(slotText, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int slot)
++            && slotText.SequenceEqual(slot.ToString("00", CultureInfo.InvariantCulture));
++    }
++
++    private static string[] ProfileFileNames(NativeProfileFile file)
++        => file == NativeProfileFile.Shared
++            ? [DirectoryNativeDatStore.SharedFileName, DirectoryNativeDatStore.SharedBackupFileName]
++            : [DirectoryNativeDatStore.ReadTextFileName, DirectoryNativeDatStore.ReadTextBackupFileName];
++
++    /// <summary>Whether <paramref name="bytes"/> is what this profile's identity and codecs expect for
++    /// <paramref name="name"/>; a text sidecar only has to exist.</summary>
++    internal bool TryValidate(string name, ReadOnlySpan<byte> bytes, out string? error, bool requireNumberedPayload = false)
++    {
++        try
++        {
++            Validate(name, bytes, requireNumberedPayload);
++            error = null;
++            return true;
++        }
++        catch (Exception exception) when (
++            exception is InvalidDataException or FormatException or ArgumentException
++                or IndexOutOfRangeException or OverflowException)
++        {
++            error = exception.Message;
++            return false;
++        }
++    }
++
++    private void Validate(string name, ReadOnlySpan<byte> bytes, bool requireNumberedPayload)
++    {
++        if (name.EndsWith(".STH", StringComparison.OrdinalIgnoreCase))
++        {
++            NumberedThumbnailCodec.Decode(bytes);
++            return;
++        }
++        bool readText =
++            name.Equals(DirectoryNativeDatStore.ReadTextFileName, StringComparison.OrdinalIgnoreCase)
++            || name.Equals(DirectoryNativeDatStore.ReadTextBackupFileName, StringComparison.OrdinalIgnoreCase);
++        bool shared =
++            name.Equals(DirectoryNativeDatStore.SharedFileName, StringComparison.OrdinalIgnoreCase)
++            || name.Equals(DirectoryNativeDatStore.SharedBackupFileName, StringComparison.OrdinalIgnoreCase);
++        if (readText)
++        {
++            ReadTextDatabaseCodec.Decode(bytes, _identity);
++            return;
++        }
++        if (!shared && !IsNumberedFileName(name)) return;   // a text sidecar
++
++        NativeSaveDocument document = NativeSaveContainerCodec.Decode(bytes);
++        _identity.Validate(document.Metadata);
++        if (shared)
++        {
++            // What the profile's loader reads: the shared payload must decode too, not just its container.
++            SharedProfilePayloadCodec.Decode(document.Payload, document.Metadata);
++            return;
++        }
++
++        // Container and identity are what AGE checks on load; the payload check only reports, since a build whose
++        // numbered layout this port does not decode must not have its saves isolated.
++        try
++        {
++            NativeNumberedSaveCodec.Decode(
++                document.Payload, _identity.NumberedGfxRecordSize, _identity.NumberedSoundEffects);
++        }
++        catch (InvalidDataException) when (!requireNumberedPayload)
++        {
++            _log($"save-recovery: {name} has a numbered payload this build does not decode; its container is kept.");
++        }
++    }
++
++    private bool TryReadValid(string name, string path) => TryReadValid(name, path, out _);
++
++    private bool TryReadValid(string name, string path, out byte[] bytes)
++    {
++        bytes = [];
++        try
++        {
++            byte[] source = File.ReadAllBytes(path);
++            if (!TryValidate(name, source, out string? error))
++            {
++                _log($"save-recovery: {name} failed validation: {error}");
++                return false;
++            }
++            bytes = source;
++            return true;
++        }
++        catch (Exception error) when (IsFileError(error))
++        {
++            _log($"save-recovery: {name} cannot be read: {error.Message}");
++            return false;
++        }
++    }
++
++    /// <summary>Keep a damaged file under a unique name. During repair, leave the original in place until replacement.</summary>
++    private string? TryIsolate(string path, bool keepOriginal = false)
++    {
++        string target = path + IsolatedMarker
++            + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture)
++            + "-" + Guid.NewGuid().ToString("N");
++        try
++        {
++            if (keepOriginal)
++                WriteThrough(target, File.ReadAllBytes(path));
++            else
++                File.Move(path, target);
++            return Path.GetFileName(target);
++        }
++        catch (Exception error) when (IsFileError(error))
++        {
++            _log($"save-recovery: cannot set aside {Path.GetFileName(path)}: {error.Message}");
++        }
++        return null;
++    }
++
++    private void DiscardStagingLeftovers()
++    {
++        if (!Directory.Exists(_stagingRoot)) return;
++        try
++        {
++            foreach (string directory in Directory.GetDirectories(_stagingRoot))
++            {
++                if (!TryDeleteDirectory(directory)) continue;
++                _log($"save-recovery: discarded incomplete capture {Path.GetFileName(directory)}.");
++            }
++        }
++        catch (Exception error) when (IsFileError(error))
++        {
++            _log($"save-recovery: cannot clean the staging directory: {error.Message}");
++        }
++    }
++
++    private string NewVersionName()
++    {
++        _lastVersionTicks = Math.Max(DateTime.UtcNow.Ticks, _lastVersionTicks + 1);
++        return new DateTime(_lastVersionTicks, DateTimeKind.Utc)
++            .ToString("yyyyMMdd-HHmmssfffffff", CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N");
++    }
++
++    /// <summary>Write through a unique sibling and move it into place, so a crash mid-restore leaves the previous
++    /// file rather than a truncated one.</summary>
++    private static void WriteReplacing(string path, ReadOnlySpan<byte> data)
++    {
++        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
++        string temporary = path + ".restore-" + Guid.NewGuid().ToString("N");
++        try
++        {
++            WriteThrough(temporary, data);
++            File.Move(temporary, path, overwrite: true);
++        }
++        finally
++        {
++            TryDelete(temporary);
++        }
++    }
++
++    internal static void WriteThrough(string path, ReadOnlySpan<byte> data)
++    {
++        using var stream = new FileStream(
++            path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.SequentialScan);
++        stream.Write(data);
++        stream.Flush(flushToDisk: true);
++    }
++
++    private static bool TryDelete(string path)
++    {
++        try
++        {
++            if (!File.Exists(path)) return false;
++            File.Delete(path);
++            return true;
++        }
++        catch (Exception error) when (IsFileError(error))
++        {
++            return false;
++        }
++    }
++
++    private static bool TryDeleteDirectory(string path)
++    {
++        try
++        {
++            if (!Directory.Exists(path)) return false;
++            Directory.Delete(path, recursive: true);
++            return true;
++        }
++        catch (Exception error) when (IsFileError(error))
++        {
++            return false;
++        }
++    }
++
++    private static bool IsFileError(Exception error)
++        => error is IOException or UnauthorizedAccessException or NotSupportedException;
++
++    private sealed record ManifestEntry(string Sha256, long Length);
++
++    private sealed class Snapshot(string name, string directory, Dictionary<string, ManifestEntry> manifest)
++    {
++        public string Name { get; } = name;
++        public string Directory { get; } = directory;
++        public Dictionary<string, ManifestEntry> Manifest { get; } = manifest;
++
++        /// <summary>The result of this run's whole-file-set check, so one snapshot is not read twice.</summary>
++        public bool? Validated { get; set; }
++    }
++}
+diff --git a/android/hosting/AndroidSaveStore.cs b/android/hosting/AndroidSaveStore.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..65cf9f61dac72aa38b2ddad53793cf1c9e087a51
+--- /dev/null
++++ b/android/hosting/AndroidSaveStore.cs
+@@ -0,0 +1,107 @@
++using Ome.Engine.Persistence;
++
++namespace Ome.Android.Hosting;
++
++/// <summary>Preserves the native file formats and keeps a valid backup throughout profile writes.</summary>
++internal sealed class AndroidSaveStore : INativeDatStore
++{
++    private readonly string _directory;
++    private readonly INativeDatStore _inner;
++    private readonly AndroidSaveRecovery _recovery;
++
++    public AndroidSaveStore(string directory, INativeDatStore inner, Action<string> log)
++    {
++        _directory = Path.GetFullPath(directory);
++        _inner = inner;
++        _recovery = new AndroidSaveRecovery(_directory, inner.Identity, log);
++    }
++
++    public NativeSaveIdentity Identity => _inner.Identity;
++    public void Recover() => _recovery.Recover();
++    public void Checkpoint() => _recovery.Checkpoint();
++    public string? CaptureCheckpoint() => _recovery.CaptureCheckpoint();
++    public bool HasPendingArchiveRestore => _recovery.HasPendingArchiveRestore;
++    public void RestoreArchive(string archive, string gameId) => _recovery.RestoreArchive(archive, gameId);
++    public IReadOnlyList<string> SetAsideUnreadable(NativeProfileFile file) => _recovery.SetAsideUnreadable(file);
++
++    public NativeSaveDocument? LoadShared() => _inner.LoadShared();
++    public ReadTextDatabaseSnapshot? LoadReadText() => _inner.LoadReadText();
++
++    public void SaveShared(ReadOnlySpan<byte> payload, NativeSystemTime timestamp, uint accumulatedPlaySeconds)
++    {
++        var encoded = NativeSaveContainerCodec.Encode(payload, Identity.CreateMetadata(timestamp, accumulatedPlaySeconds));
++        WriteProfile(DirectoryNativeDatStore.SharedFileName, DirectoryNativeDatStore.SharedBackupFileName, encoded);
++    }
++
++    public void SaveReadText(ReadTextDatabaseSnapshot snapshot)
++    {
++        var encoded = ReadTextDatabaseCodec.Encode(snapshot, Identity);
++        WriteProfile(DirectoryNativeDatStore.ReadTextFileName, DirectoryNativeDatStore.ReadTextBackupFileName, encoded);
++    }
++
++    private void WriteProfile(string file, string backupFile, byte[] encoded)
++    {
++        Directory.CreateDirectory(_directory);
++        string primary = Path.Combine(_directory, file);
++        string backup = Path.Combine(_directory, backupFile);
++        string temporary = primary + ".pending-" + Guid.NewGuid().ToString("N");
++        string backupTemporary = temporary + ".backup";
++        try
++        {
++            AndroidSaveRecovery.WriteThrough(temporary, encoded);
++            if (ReadValidPrimary(primary, file) is { } previous)
++            {
++                AndroidSaveRecovery.WriteThrough(backupTemporary, previous);
++                File.Move(backupTemporary, backup, overwrite: true);
++            }
++            File.Move(temporary, primary, overwrite: true);
++        }
++        finally
++        {
++            TryDelete(temporary);
++            TryDelete(backupTemporary);
++        }
++    }
++
++    private byte[]? ReadValidPrimary(string path, string file)
++    {
++        try
++        {
++            byte[] data = File.ReadAllBytes(path);
++            return _recovery.TryValidate(file, data, out _) ? data : null;
++        }
++        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
++        {
++            return null;
++        }
++    }
++
++    private static void TryDelete(string path)
++    {
++        try { File.Delete(path); }
++        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
++    }
++
++    public NativeSaveMetadata? QueryNumberedMetadata(int slot) => _inner.QueryNumberedMetadata(slot);
++    public NativeSaveDocument? LoadNumbered(int slot) => _inner.LoadNumbered(slot);
++    public NativeNumberedSaveFile? LoadNumberedFile(int slot) => _inner.LoadNumberedFile(slot);
++    public bool HasNumberedSave(int slot) => _inner.HasNumberedSave(slot);
++    public bool HasNumberedThumbnail(int slot) => _inner.HasNumberedThumbnail(slot);
++    public byte[]? LoadNumberedThumbnail(int slot) => _inner.LoadNumberedThumbnail(slot);
++
++    public void SaveNumbered(int slot, ReadOnlySpan<byte> payload, NativeSystemTime timestamp, uint accumulatedPlaySeconds)
++        => _inner.SaveNumbered(slot, payload, timestamp, accumulatedPlaySeconds);
++
++    public void SaveNumberedFile(int slot, ReadOnlySpan<byte> payload, ReadOnlySpan<byte> historyTail,
++                                 NativeSystemTime timestamp, uint accumulatedPlaySeconds)
++        => _inner.SaveNumberedFile(slot, payload, historyTail, timestamp, accumulatedPlaySeconds);
++
++    public void SaveNumberedFile(int slot, ReadOnlySpan<byte> payload, ReadOnlySpan<byte> historyTail,
++                                 NativeSystemTime timestamp, uint accumulatedPlaySeconds,
++                                 IReadOnlyDictionary<string, string?> sidecars)
++        => _inner.SaveNumberedFile(slot, payload, historyTail, timestamp, accumulatedPlaySeconds, sidecars);
++
++    public void SaveNumberedThumbnail(int slot, ReadOnlySpan<byte> data) => _inner.SaveNumberedThumbnail(slot, data);
++    public int DeleteNumberedPair(int slot) => _inner.DeleteNumberedPair(slot);
++    public int CopyNumberedPair(int sourceSlot, int destinationSlot) => _inner.CopyNumberedPair(sourceSlot, destinationSlot);
++}
+diff --git a/android/hosting/AndroidStageLayout.cs b/android/hosting/AndroidStageLayout.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa8669e1e1bb475e615135f9489f357d32930014
+--- /dev/null
++++ b/android/hosting/AndroidStageLayout.cs
+@@ -0,0 +1,39 @@
++namespace Ome.Engine.Hosting;
++
++internal readonly record struct AndroidButtonRect(double X, double Y, double Width, double Height);
++
++/// <summary>
++/// Where the game canvas and the two shortcut columns go on a screen, for any logical canvas. The canvas is fitted and
++/// centred between two gutters, and each column stays inside its gutter, so the buttons never cover the game.
++/// </summary>
++internal static class AndroidStageLayout
++{
++    /// <summary>A size designed for a 600-pixel-high screen, on one of <paramref name="screenHeight"/> pixels.
++    /// </summary>
++    public static int Pixels(int pixels, double screenHeight)
++        => Math.Max(1, (int)Math.Round(pixels * Math.Max(0.65, screenHeight / 600)));
++
++    public static AndroidCanvasRect Canvas(double screenWidth, double screenHeight, int logicalWidth, int logicalHeight)
++    {
++        double gutter = Math.Min(Pixels(84, screenHeight), screenWidth / 4);
++        var fit = AndroidCanvasRect.Fit(screenWidth - 2 * gutter, screenHeight, logicalWidth, logicalHeight);
++        return fit with { X = fit.X + gutter };
++    }
++
++    /// <summary>A column of <paramref name="count"/> buttons, centred on the screen's height in the bar left or right of
++    /// the canvas.</summary>
++    public static AndroidButtonRect[] Column(AndroidCanvasRect canvas, double screenWidth, double screenHeight,
++                                             int count, bool right)
++    {
++        if (count <= 0 || canvas.Width <= 0) return [];
++        double margin = Math.Min(Pixels(8, screenHeight), canvas.X / 4);
++        double width = Math.Max(0, Math.Min(Pixels(92, screenHeight), canvas.X - 2 * margin));
++        double height = Math.Min(Pixels(54, screenHeight), (screenHeight - (count - 1) * margin) / count);
++        double x = (canvas.X - width) / 2;
++        if (right) x = screenWidth - x - width;
++        double top = (screenHeight - (count * height + (count - 1) * margin)) / 2;
++        var rects = new AndroidButtonRect[count];
++        for (int i = 0; i < count; i++) rects[i] = new AndroidButtonRect(x, top + i * (height + margin), width, height);
++        return rects;
++    }
++}
+diff --git a/android/hosting/Ome.Android.Hosting.csproj b/android/hosting/Ome.Android.Hosting.csproj
+new file mode 100644
+index 0000000000000000000000000000000000000000..8f303b44d5e1128f5b47fcc0482fd5cf9499b4a9
+--- /dev/null
++++ b/android/hosting/Ome.Android.Hosting.csproj
+@@ -0,0 +1,12 @@
++<Project Sdk="Microsoft.NET.Sdk">
++  <PropertyGroup>
++    <TargetFramework>net10.0</TargetFramework>
++    <ImplicitUsings>enable</ImplicitUsings>
++    <Nullable>enable</Nullable>
++  </PropertyGroup>
++  <ItemGroup>
++    <InternalsVisibleTo Include="OME" />
++    <InternalsVisibleTo Include="Ome.Android.Tests" />
++    <ProjectReference Include="../../engine/Ome.Engine/Ome.Engine.csproj" />
++  </ItemGroup>
++</Project>

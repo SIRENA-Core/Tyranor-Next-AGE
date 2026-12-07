@@ -1,0 +1,928 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tyranor Next <tyranor@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 00:37:14 -0800
+Subject: [PATCH] tyn: add Android SAF plugin and dual-ABI FFmpeg build script
+
+
+diff --git a/android/native/ffmpeg/build-android.sh b/android/native/ffmpeg/build-android.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b7deb64e01afb0879fee7941fdcfd715fa51822
+--- /dev/null
++++ b/android/native/ffmpeg/build-android.sh
+@@ -0,0 +1,225 @@
++#!/usr/bin/env bash
++# Run on Linux/WSL with the NDK r29 Linux package. Optional arguments select an ABI.
++# OME_MOVIE_NATIVE_DIR, ANDROID_NDK_ROOT, OME_ANDROID_OUTPUT and JOBS can be overridden.
++set -euo pipefail
++export LC_ALL=C
++
++script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
++default_native="$script_dir/../../../native/ome_movie_ffmpeg"
++native="$(cd -- "${OME_MOVIE_NATIVE_DIR:-$default_native}" && pwd -P)"
++output="${OME_ANDROID_OUTPUT:-${TMPDIR:-/tmp}/ome_movie_ffmpeg-android}"
++ndk="${ANDROID_NDK_ROOT:-$output/work/android-ndk-r29}"
++if [[ "$output" == "$native" || "$output" == "$native/"* ]]; then
++    echo 'Use an output directory outside the native source directory.' >&2
++    exit 2
++fi
++mkdir -p -- "$output/work" "$output/logs"
++output="$(cd -- "$output" && pwd -P)"
++if [[ -z "${ANDROID_NDK_ROOT:-}" && ! -f "$ndk/source.properties" ]]; then
++    ndk_archive="$output/work/android-ndk-r29-linux.zip"
++    ndk_sha=87e2bb7e9be5d6a1c6cdf5ec40dd4e0c6d07c30b
++    if [[ ! -f "$ndk_archive" ]]; then
++        curl --fail --location --connect-timeout 20 --max-time 900 --retry 3 \
++            --output "$ndk_archive.partial" \
++            https://dl.google.com/android/repository/android-ndk-r29-linux.zip
++        printf '%s  %s\n' "$ndk_sha" "$ndk_archive.partial" | sha1sum -c -
++        mv -- "$ndk_archive.partial" "$ndk_archive"
++    fi
++    printf '%s  %s\n' "$ndk_sha" "$ndk_archive" | sha1sum -c -
++    unzip -oq "$ndk_archive" -d "$output/work"
++fi
++
++tools="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
++api=24
++if [[ ! -x "$tools/llvm-readelf" ]] || ! grep -Eq '^Pkg.Revision = 29\.0\.14206865[[:space:]]*$' "$ndk/source.properties"; then
++    echo "Set ANDROID_NDK_ROOT to Linux NDK r29 (29.0.14206865); tried $ndk" >&2
++    exit 2
++fi
++
++for command in curl make nasm python3 sha256sum tar; do
++    command -v "$command" >/dev/null || { echo "Missing command: $command" >&2; exit 2; }
++done
++
++case "${1:-all}" in
++    all) abis=(x86_64 arm64-v8a) ;;
++    x86_64 | arm64-v8a) abis=("$1") ;;
++    *) echo "Usage: $0 [all|x86_64|arm64-v8a]" >&2; exit 2 ;;
++esac
++
++manifest="$native/ffmpeg-source.json"
++manifest_value() {
++    python3 -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))[sys.argv[2]])' \
++        "$manifest" "$1"
++}
++version="$(manifest_value version)"
++source_name="$(manifest_value archive)"
++source_sha="$(manifest_value sha256)"
++source_size="$(manifest_value size)"
++source_url="$(manifest_value url)"
++archive="$output/work/$source_name"
++if [[ ! -f "$archive" ]]; then
++    curl --fail --location --connect-timeout 20 --max-time 180 --retry 3 --output "$archive.partial" "$source_url"
++    printf '%s  %s\n' "$source_sha" "$archive.partial" | sha256sum -c -
++    mv -- "$archive.partial" "$archive"
++fi
++if [[ "$(stat -c '%s' -- "$archive")" != "$source_size" ]]; then
++    echo "Source archive size differs from $source_size bytes." >&2
++    exit 1
++fi
++printf '%s  %s\n' "$source_sha" "$archive" | sha256sum -c -
++
++# Preserve the desktop manifest feature set, then add Android's MPEG-2, PCM and WMA coverage.
++common_flag_list="$(python3 - "$manifest" <<'PY'
++import json
++import sys
++
++with open(sys.argv[1], encoding="utf-8") as manifest:
++    for flag in json.load(manifest)["configure_flags"]:
++        if flag not in {"--disable-static", "--enable-shared"}:
++            print(flag)
++PY
++)"
++mapfile -t common_flags <<< "$common_flag_list"
++extra_decoders=(
++    mpeg2video wmav1 wmapro wmalossless
++    pcm_dvd pcm_u8 pcm_s8 pcm_s16le pcm_s16be pcm_s24le pcm_s24be
++    pcm_s32le pcm_s32be pcm_f32le pcm_f64le pcm_alaw pcm_mulaw
++)
++decoder_list="$(IFS=,; printf '%s' "${extra_decoders[*]}")"
++jobs="${JOBS:-$(nproc)}"
++
++build_abi() (
++    set -euo pipefail
++    local abi="$1" arch triple output_name machine
++    case "$abi" in
++        x86_64) arch=x86_64; triple=x86_64-linux-android; output_name=android-x64; machine='Advanced Micro Devices X86-64' ;;
++        arm64-v8a) arch=aarch64; triple=aarch64-linux-android; output_name=android-arm64; machine=AArch64 ;;
++    esac
++
++    local compiler="$tools/$triple$api-clang"
++    local dest="$output/$output_name"
++    local log="$output/logs/$output_name-build.log"
++    local report="$output/logs/$output_name-elf.log"
++    local work
++    work="$(mktemp -d -- "$output/work/$output_name.XXXXXXXX")"
++    # Check the canonical target before cleaning up this invocation's temporary tree.
++    [[ "$(realpath -- "$work")" == "$output/work/$output_name."* ]]
++    trap 'rm -rf -- "$work"' EXIT
++    trap 'tail -n 90 "$log" >&2' ERR
++    mkdir -p -- "$dest" "$work/build" "$work/src" "$work/tmp"
++    export TMPDIR="$work/tmp"
++    if [[ "$work" == /mnt/[a-z]/* ]] && command -v tar.exe >/dev/null && command -v wslpath >/dev/null; then
++        tar.exe -xf "$(wslpath -w "$archive")" -C "$(wslpath -w "$work/src")" --strip-components=1
++    else
++        tar -xJf "$archive" -C "$work/src" --strip-components=1
++    fi
++
++    # Use a version script to export only the C ABI declared by the shim header.
++    python3 - "$native/ome_movie.h" "$work" <<'PY'
++import pathlib
++import re
++import sys
++
++header, work = map(pathlib.Path, sys.argv[1:])
++symbols = sorted(re.findall(r"\bOME_MOVIE_CALL\s+((?:ome_movie|ome_sound)_\w+)\s*\(",
++                            header.read_text(encoding="utf-8")))
++if not symbols or len(symbols) != len(set(symbols)):
++    raise SystemExit("Expected unique native entry points in ome_movie.h")
++(work / "expected-exports").write_text("\n".join(symbols) + "\n", encoding="ascii")
++(work / "exports.map").write_text(
++    "{\n  global:\n" + "".join(f"    {symbol};\n" for symbol in symbols) + "  local: *;\n};\n",
++    encoding="ascii",
++)
++PY
++
++    local configure=(
++        "$work/src/configure" "${common_flags[@]}"
++        --target-os=android "--arch=$arch" --enable-cross-compile
++        "--cc=$compiler" "--ld=$compiler" "--ar=$tools/llvm-ar" "--nm=$tools/llvm-nm"
++        "--ranlib=$tools/llvm-ranlib" "--strip=$tools/llvm-strip"
++        --enable-pthreads --enable-static --disable-shared --enable-pic
++        "--enable-decoder=$decoder_list"
++    )
++    local so="$work/libome_movie_ffmpeg.so"
++    echo "Building FFmpeg $version for $abi at API $api with $jobs make jobs ($log)"
++    (
++        echo "FFmpeg version: $version"
++        echo "FFmpeg archive: $source_url"
++        echo "FFmpeg SHA-256: $source_sha"
++        sha256sum -- "$native/ome_movie.c" "$native/ome_movie.h" "$manifest"
++        "$compiler" --version
++        cd -- "$work/build"
++        printf 'Configure:'
++        printf ' %q' "${configure[@]}"
++        printf '\n'
++        if ! "${configure[@]}"; then
++            if [[ -f ffbuild/config.log ]]; then tail -n 160 ffbuild/config.log; fi
++            exit 1
++        fi
++        make -j"$jobs"
++        "$compiler" -std=c11 -O2 -Wall -Wextra -fPIC -fvisibility=hidden \
++            -I "$work/src" -I "$work/build" \
++            -shared -Wl,-z,defs -Wl,-z,max-page-size=16384 \
++            -Wl,-soname,libome_movie_ffmpeg.so \
++            -Wl,--exclude-libs,ALL "-Wl,--version-script=$work/exports.map" \
++            -o "$so" "$native/ome_movie.c" \
++            -Wl,--start-group libavformat/libavformat.a libavcodec/libavcodec.a \
++            libswscale/libswscale.a libswresample/libswresample.a libavutil/libavutil.a \
++            -Wl,--end-group -lm
++        "$tools/llvm-strip" --strip-unneeded "$so"
++    ) > "$log" 2>&1
++
++    {
++        "$tools/llvm-readelf" --file-header --program-headers --dynamic-table \
++            --version-info --notes --hex-dump=.note.android.ident -W "$so"
++        printf '\nDynamic exports\n'
++        "$tools/llvm-nm" --dynamic --defined-only --extern-only --format=posix "$so" \
++            | awk '{print $1}' | sort | tee "$work/actual-exports"
++        printf '\n'
++    } > "$report"
++
++    python3 - "$report" "$machine" "$api" "$tools/../sysroot/usr/lib/$triple/$api" <<'PY' | tee -a "$report"
++import pathlib
++import re
++import struct
++import sys
++
++report, machine, api, syslib = sys.argv[1:]
++elf = pathlib.Path(report).read_text(encoding="utf-8")
++assert re.search(r"^\s*Class:\s+ELF64\s*$", elf, re.M), "ELF class"
++assert re.search(r"^\s*Type:\s+DYN\b", elf, re.M), "ELF type"
++assert re.search(r"^\s*Machine:\s+" + re.escape(machine) + r"\s*$", elf, re.M), "ELF machine"
++assert re.findall(r"\(SONAME\).*\[(.*?)\]", elf) == ["libome_movie_ffmpeg.so"], "SONAME"
++needed = re.findall(r"\(NEEDED\).*\[(.*?)\]", elf)
++allowed = {"libc.so", "libm.so", "libdl.so", "libz.so", "liblog.so", "libandroid.so"}
++assert needed and set(needed) <= allowed, f"Unexpected DT_NEEDED entries: {needed}"
++for lib in needed:
++    assert (pathlib.Path(syslib) / lib).is_file(), f"No API {api} stub for {lib}"
++assert not re.search(r"GLIBC_|libc\.so\.6|\((?:RPATH|RUNPATH)\)", elf), "Host linkage or runtime search path"
++loads = re.findall(r"^\s*LOAD\s+(.+)$", elf, re.M)
++assert loads, "Missing PT_LOAD"
++for load in loads:
++    offset, address, *_, alignment = load.split()
++    assert int(alignment, 16) == 0x4000, f"Invalid PT_LOAD alignment: {load}"
++    assert (int(offset, 16) - int(address, 16)) % 0x4000 == 0, f"Invalid PT_LOAD congruency: {load}"
++
++note = elf.split("Hex dump of section '.note.android.ident':", 1)[1]
++row = re.search(r"^\s*0x[0-9a-f]+\s+([0-9a-f]{8})\s+([0-9a-f]{8})\s+([0-9a-f]{8})\s+([0-9a-f]{8})", note, re.M)
++assert row, "Missing Android ELF note data"
++namesz, _, note_type = struct.unpack("<III", bytes.fromhex("".join(row.groups()[:3])))
++assert (namesz, note_type, row[4]) == (8, 1, "416e6472"), "Android ELF note header"
++api_row = re.search(r"^\s*0x[0-9a-f]+\s+6f696400\s+([0-9a-f]{8})", note, re.M)
++assert api_row and int.from_bytes(bytes.fromhex(api_row[1]), "little") == int(api), "Android ABI API level"
++print(f"PASS ELF64 {machine}, API {api}, SONAME, {len(loads)} aligned PT_LOAD, NDK DT_NEEDED: {', '.join(needed)}")
++PY
++    diff -u "$work/expected-exports" "$work/actual-exports" | tee -a "$report"
++    printf 'PASS Dynamic exports match ome_movie.h (%s symbols)\n' "$(wc -l < "$work/actual-exports")" | tee -a "$report"
++    cp -- "$work/src/COPYING.LGPLv2.1" "$output/logs/FFmpeg-LGPLv2.1.txt"
++    mv -f -- "$so" "$dest/libome_movie_ffmpeg.so"
++    stat -c '%s bytes  %n' -- "$dest/libome_movie_ffmpeg.so" | tee -a "$report"
++    sha256sum -- "$dest/libome_movie_ffmpeg.so" | tee -a "$report"
++)
++
++for abi in "${abis[@]}"; do
++    build_abi "$abi"
++done
+diff --git a/android/plugins/ome-saf/INTEGRATION.md b/android/plugins/ome-saf/INTEGRATION.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..18809a441cec6e88fc20dc858a1ebbea1b71a6ae
+--- /dev/null
++++ b/android/plugins/ome-saf/INTEGRATION.md
+@@ -0,0 +1,7 @@
++# Android SAF and game library
++
++Run `tools/android/Export-Android.ps1` after loading the Android toolchain environment. It builds the debug AAR with the Godot Android template's Gradle wrapper and compiles against that template's `classes.jar`. AARs are cached outside the checkout by plugin source, Godot compile classes and Gradle wrapper version.
++
++Godot registers `OmeSaf` as a v2 singleton. The Android game library uses the system picker for game directories and save ZIPs. It copies a selected tree into app storage, verifies the catalog and archive ranges, then publishes the installation and active game. The startup page and in-game shortcut bar both open the library.
++
++Save export captures the running profile at a VM boundary. Import checks the ZIP's manifest, sizes, SHA-256 hashes and game ID. The confirmation action checks the archive again while the profile run lock is held at a VM boundary, validates native saves, captures the previous save set and applies the archive. Recovery completes a published import after an interruption. The game restarts to load the recovered profile.
+diff --git a/android/plugins/ome-saf/gradle.properties b/android/plugins/ome-saf/gradle.properties
+new file mode 100644
+index 0000000000000000000000000000000000000000..4952e63f325220ec654184b7209056b2323eb8c5
+--- /dev/null
++++ b/android/plugins/ome-saf/gradle.properties
+@@ -0,0 +1,4 @@
++android.useAndroidX=true
++# Godot 4.7 ships AGP 8.6.1 with compileSdk 36 in the Android template.
++android.suppressUnsupportedCompileSdk=36
++org.gradle.jvmargs=-Xmx1536m -Dfile.encoding=UTF-8
+diff --git a/android/plugins/ome-saf/saf/build.gradle b/android/plugins/ome-saf/saf/build.gradle
+new file mode 100644
+index 0000000000000000000000000000000000000000..a057f6b2f938772c19e64b8eed98d222b4687350
+--- /dev/null
++++ b/android/plugins/ome-saf/saf/build.gradle
+@@ -0,0 +1,24 @@
++plugins {
++    id 'com.android.library' version '8.6.1'
++}
++
++def godotClasses = providers.gradleProperty('godotClasses').map { file(it) }
++android {
++    namespace 'org.openmaid.saf'
++    compileSdk 36
++    buildToolsVersion '36.1.0'
++
++    defaultConfig {
++        minSdk 24
++        consumerProguardFiles 'consumer-rules.pro'
++    }
++    compileOptions {
++        sourceCompatibility JavaVersion.VERSION_17
++        targetCompatibility JavaVersion.VERSION_17
++    }
++}
++
++dependencies {
++    // These classes come from the exact Godot .NET template; the host supplies them at runtime.
++    compileOnly files(godotClasses)
++}
+diff --git a/android/plugins/ome-saf/saf/consumer-rules.pro b/android/plugins/ome-saf/saf/consumer-rules.pro
+new file mode 100644
+index 0000000000000000000000000000000000000000..9844133afdac8505a24d2d3cdfbcd56b9657c009
+--- /dev/null
++++ b/android/plugins/ome-saf/saf/consumer-rules.pro
+@@ -0,0 +1,4 @@
++-keep class org.openmaid.saf.OmeSafPlugin { *; }
++-keepclassmembers class * {
++    @org.godotengine.godot.plugin.UsedByGodot <methods>;
++}
+diff --git a/android/plugins/ome-saf/saf/src/main/AndroidManifest.xml b/android/plugins/ome-saf/saf/src/main/AndroidManifest.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..3746a839b2ea2e36c9b8936f9a2ef5f061bdb696
+--- /dev/null
++++ b/android/plugins/ome-saf/saf/src/main/AndroidManifest.xml
+@@ -0,0 +1,6 @@
++<manifest xmlns:android="http://schemas.android.com/apk/res/android">
++    <application>
++        <meta-data android:name="org.godotengine.plugin.v2.OmeSaf"
++                   android:value="org.openmaid.saf.OmeSafPlugin" />
++    </application>
++</manifest>
+diff --git a/android/plugins/ome-saf/saf/src/main/java/org/openmaid/saf/OmeSafPlugin.java b/android/plugins/ome-saf/saf/src/main/java/org/openmaid/saf/OmeSafPlugin.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d175d8e38f65386d9bf79675b5246e6626114ae
+--- /dev/null
++++ b/android/plugins/ome-saf/saf/src/main/java/org/openmaid/saf/OmeSafPlugin.java
+@@ -0,0 +1,581 @@
++package org.openmaid.saf;
++
++import android.app.Activity;
++import android.content.ContentResolver;
++import android.content.Context;
++import android.content.Intent;
++import android.content.UriPermission;
++import android.content.res.AssetFileDescriptor;
++import android.database.Cursor;
++import android.net.Uri;
++import android.os.CancellationSignal;
++import android.os.OperationCanceledException;
++import android.os.StatFs;
++import android.os.SystemClock;
++import android.provider.DocumentsContract;
++import android.system.ErrnoException;
++import android.system.OsConstants;
++
++import org.godotengine.godot.Godot;
++import org.godotengine.godot.plugin.GodotPlugin;
++import org.godotengine.godot.plugin.SignalInfo;
++import org.godotengine.godot.plugin.UsedByGodot;
++
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import android.system.Os;
++import java.util.ArrayList;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Locale;
++import java.util.Set;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++
++import static android.provider.DocumentsContract.Document.*;
++
++public final class OmeSafPlugin extends GodotPlugin {
++    private static final int TREE_PICKER = 0x5341;
++    private static final int EXPORT_PICKER = 0x5342;
++    private static final int IMPORT_PICKER = 0x5343;
++    private static final int BUFFER_BYTES = 256 * 1024;
++    private static final long RESERVE_BYTES = 16L * 1024 * 1024;
++    private static final int MAX_DOCUMENTS = 50_000;
++    private static final int MAX_DEPTH = 64;
++    private static final long MAX_ARCHIVE_BYTES = 1024L * 1024 * 1024;
++    private static final String[] COLUMNS = {
++        COLUMN_DOCUMENT_ID, COLUMN_DISPLAY_NAME, COLUMN_MIME_TYPE, COLUMN_SIZE, COLUMN_FLAGS
++    };
++
++    private final ExecutorService worker = Executors.newSingleThreadExecutor();
++    private final Object gate = new Object();
++    private Operation active;
++    private boolean destroyed;
++
++    public OmeSafPlugin(Godot godot) { super(godot); }
++
++    @Override public String getPluginName() { return "OmeSaf"; }
++
++    @Override public Set<SignalInfo> getPluginSignals() {
++        Set<SignalInfo> signals = new HashSet<>();
++        signals.add(new SignalInfo("saf_tree_selected", String.class, String.class));
++        signals.add(new SignalInfo("saf_progress", String.class, String.class, String.class, String.class));
++        signals.add(new SignalInfo("saf_completed", String.class, String.class));
++        signals.add(new SignalInfo("saf_failed", String.class, String.class, String.class));
++        signals.add(new SignalInfo("saf_cancelled", String.class));
++        return signals;
++    }
++
++    @UsedByGodot public String getExternalFilesDirectory() {
++        Context context = getContext();
++        File external = context == null ? null : context.getExternalFilesDir(null);
++        return external == null ? "" : external.getAbsolutePath();
++    }
++
++    @UsedByGodot public String getAvailableStorageBytes(String path) {
++        try {
++            File external = externalRoot();
++            File ancestor = new File(path).getCanonicalFile();
++            if (!ancestor.equals(external) && !inside(ancestor, external)) return "-1";
++            while (!ancestor.exists()) ancestor = ancestor.getParentFile();
++            return Long.toString(available(ancestor));
++        } catch (IOException | RuntimeException error) {
++            return "-1";
++        }
++    }
++
++    @UsedByGodot public boolean openGameDirectoryPicker() {
++        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
++            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
++                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
++                    | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
++        return launchPicker(TREE_PICKER, "tree", null, intent);
++    }
++
++    @UsedByGodot public boolean startCopyTreeToDir(String treeUri, String destStagingDir) {
++        Operation op = begin(0, "copy", destStagingDir);
++        if (op == null) return false;
++        enqueue(op, () -> copyTree(op, Uri.parse(treeUri)));
++        return true;
++    }
++
++    @UsedByGodot public boolean exportArchiveFile(String sourceArchivePath, String suggestedName) {
++        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT)
++            .addCategory(Intent.CATEGORY_OPENABLE)
++            .setType("application/zip")
++            .putExtra(Intent.EXTRA_TITLE, suggestedName)
++            .addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
++        return launchPicker(EXPORT_PICKER, "export", sourceArchivePath, intent);
++    }
++
++    @UsedByGodot public boolean importArchiveFile(String destinationArchivePath) {
++        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT)
++            .addCategory(Intent.CATEGORY_OPENABLE)
++            .setType("*/*")
++            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
++        return launchPicker(IMPORT_PICKER, "import", destinationArchivePath, intent);
++    }
++
++    @UsedByGodot public boolean releaseGameDirectoryPermission(String treeUri) {
++        synchronized (gate) {
++            if (active != null || destroyed) return false;
++            try {
++                resolver().releasePersistableUriPermission(Uri.parse(treeUri), Intent.FLAG_GRANT_READ_URI_PERMISSION);
++                return true;
++            } catch (IOException | RuntimeException error) {
++                return false;
++            }
++        }
++    }
++
++    @UsedByGodot public boolean cancelOperation() {
++        Operation op;
++        synchronized (gate) {
++            op = active;
++            if (op == null || op.committed || op.cancelled) return false;
++            op.cancelled = true;
++        }
++        // A provider can take time to respond to cancellation. Keep the render thread free.
++        new Thread(op.signal::cancel, "ome-saf-cancel").start();
++        return true;
++    }
++
++    private boolean launchPicker(int code, String kind, String path, Intent intent) {
++        Operation op = begin(code, kind, path);
++        if (op == null) return false;
++        Activity activity = getActivity();
++        if (activity == null) {
++            fail(op, new IOException("Android activity unavailable."));
++            return true;
++        }
++        activity.runOnUiThread(() -> {
++            try {
++                checkCancelled(op);
++                activity.startActivityForResult(intent, code);
++            } catch (RuntimeException error) {
++                fail(op, error);
++            }
++        });
++        return true;
++    }
++
++    @Override public void onMainActivityResult(int requestCode, int resultCode, Intent data) {
++        Operation op;
++        synchronized (gate) {
++            op = active;
++            if (op == null || op.requestCode != requestCode || op.pickerReturned) return;
++            op.pickerReturned = true;
++        }
++        if (resultCode != Activity.RESULT_OK || data == null || data.getData() == null) {
++            finish(op, "saf_cancelled", op.kind);
++            return;
++        }
++        Uri uri = data.getData();
++        enqueue(op, () -> {
++            if (!ContentResolver.SCHEME_CONTENT.equals(uri.getScheme()))
++                throw new SecurityException("The picker returned an invalid content URI.");
++            if (requestCode == TREE_PICKER) {
++                checkCancelled(op);
++                ContentResolver resolver = resolver();
++                if (!DocumentsContract.isTreeUri(uri)
++                    || (data.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION) == 0)
++                    throw new SecurityException("No readable tree grant.");
++                boolean alreadyPersisted = hasReadGrant(resolver, uri);
++                resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
++                try {
++                    markCommitted(op);
++                } catch (OperationCanceledException error) {
++                    if (!alreadyPersisted) releaseGrant(resolver, uri);
++                    throw error;
++                }
++                finish(op, "saf_tree_selected", uri.toString(), DocumentsContract.getTreeDocumentId(uri));
++            } else if (requestCode == IMPORT_PICKER) {
++                receiveArchive(op, uri);
++            } else {
++                sendArchive(op, uri);
++            }
++        });
++    }
++
++    @Override public void onMainDestroy() {
++        synchronized (gate) { destroyed = true; }
++        cancelOperation();
++        worker.shutdown();
++    }
++
++    private Operation begin(int requestCode, String kind, String path) {
++        synchronized (gate) {
++            if (destroyed || active != null) return null;
++            active = new Operation(requestCode, kind, path);
++            return active;
++        }
++    }
++
++    private void enqueue(Operation op, Work work) {
++        try {
++            worker.execute(() -> {
++                try { work.run(); }
++                catch (IOException | RuntimeException error) { fail(op, error); }
++            });
++        } catch (RuntimeException error) {
++            fail(op, error);
++        }
++    }
++
++    private void fail(Operation op, Exception error) {
++        if ((op.cancelled || error instanceof OperationCanceledException) && error.getSuppressed().length == 0) {
++            finish(op, "saf_cancelled", op.kind);
++            return;
++        }
++        String code = error instanceof SecurityException ? "permission_revoked"
++            : error instanceof NoSpace || isNoSpace(error) ? "no_space"
++            : error instanceof OperationCanceledException ? "cleanup_failed" : "io_error";
++        String detail = error.getMessage() == null ? error.toString() : error.getMessage();
++        for (Throwable cleanup : error.getSuppressed()) detail += " " + cleanup.getMessage();
++        finish(op, "saf_failed", op.kind, code, detail);
++    }
++
++    private void finish(Operation op, String signal, Object... args) {
++        synchronized (gate) {
++            if (active != op) return;
++            active = null;
++            if (destroyed) return;
++        }
++        emitSignal(signal, args);
++    }
++
++    private void markCommitted(Operation op) {
++        synchronized (gate) {
++            checkCancelled(op);
++            op.committed = true;
++        }
++    }
++
++    private static void checkCancelled(Operation op) {
++        if (op.cancelled) throw new OperationCanceledException();
++    }
++
++    private void progress(Operation op, String phase, long bytes, long total, boolean force) {
++        long now = SystemClock.elapsedRealtime();
++        if (!force && now - op.lastProgress < 120) return;
++        op.lastProgress = now;
++        emitSignal("saf_progress", op.kind, phase, Long.toString(bytes), Long.toString(total));
++    }
++
++    private void copyTree(Operation op, Uri uri) throws IOException {
++        ContentResolver resolver = resolver();
++        if (!ContentResolver.SCHEME_CONTENT.equals(uri.getScheme())
++            || !DocumentsContract.isTreeUri(uri) || !hasReadGrant(resolver, uri))
++            throw new SecurityException("The directory grant was revoked. Select the directory again.");
++        File target = checkedStagingPath(op.path, "games/.incoming", "[a-f0-9]{32}");
++        progress(op, "checking", 0, -1, true);
++        Tree tree = new Tree();
++        String rootId = DocumentsContract.getTreeDocumentId(uri);
++        tree.ids.add(rootId);
++        listTree(op, resolver, uri, rootId, "", 1, tree);
++        long total = tree.unknownSize ? -1 : tree.knownBytes;
++        requireSpace(target.getParentFile(), tree.knownBytes);
++
++        checkCancelled(op);
++        if (!target.mkdir()) throw new IOException("Cannot create staging directory.");
++        try {
++            File external = target.getParentFile();
++            byte[] buffer = new byte[BUFFER_BYTES];
++            long done = 0;
++            progress(op, "copying", done, total, true);
++            for (Entry entry : tree.entries) {
++                checkCancelled(op);
++                File output = new File(target, entry.relativePath);
++                if (entry.directory) {
++                    if (!output.mkdir()) throw new IOException("Cannot create " + entry.relativePath);
++                    continue;
++                }
++                Uri document = DocumentsContract.buildDocumentUriUsingTree(uri, entry.documentId);
++                try (AssetFileDescriptor fd = openRead(resolver, document, op);
++                     InputStream input = fd.createInputStream();
++                     FileOutputStream out = new FileOutputStream(output)) {
++                    long fileBytes = transfer(op, input, out, buffer, external, done, total, Long.MAX_VALUE);
++                    if (entry.size >= 0 && fileBytes != entry.size)
++                        throw new IOException("Source size changed while reading " + entry.relativePath);
++                    out.getFD().sync();
++                    done = Math.addExact(done, fileBytes);
++                }
++            }
++            progress(op, "copying", done, total, true);
++            markCommitted(op);
++        } catch (IOException | RuntimeException error) {
++            cleanLocal(target, error);
++            throw error;
++        }
++        finish(op, "saf_completed", op.kind, target.getAbsolutePath());
++    }
++
++    private static void listTree(Operation op, ContentResolver resolver, Uri treeUri, String parentId,
++                                 String prefix, int depth, Tree tree) throws IOException {
++        if (depth > MAX_DEPTH) throw new IOException("The selected directory is too deeply nested.");
++        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId);
++        List<Entry> directories = new ArrayList<>();
++        Set<String> names = new HashSet<>();
++        checkCancelled(op);
++        try (Cursor rows = resolver.query(children, COLUMNS, null, null, null, op.signal)) {
++            if (rows == null) throw new IOException("The document provider did not list the selected directory.");
++            while (rows.moveToNext()) {
++                checkCancelled(op);
++                String id = rows.getString(0);
++                String name = rows.getString(1);
++                if (!validName(name) || !names.add(name.toLowerCase(Locale.ROOT)))
++                    throw new IOException("Invalid or ambiguous document name: " + name);
++                if (id == null || !tree.ids.add(id) || tree.ids.size() > MAX_DOCUMENTS + 1)
++                    throw new IOException("Duplicate document ID or too many documents.");
++                boolean directory = MIME_TYPE_DIR.equals(rows.getString(2));
++                if (!directory && (rows.getInt(4) & FLAG_VIRTUAL_DOCUMENT) != 0)
++                    throw new IOException("Virtual document cannot be copied: " + name);
++                long size = directory || rows.isNull(3) ? -1 : rows.getLong(3);
++                String relative = prefix + name;
++                Entry entry = new Entry(id, relative, directory, size);
++                tree.entries.add(entry);
++                if (directory) directories.add(entry);
++                else if (size < 0) tree.unknownSize = true;
++                else tree.knownBytes = Math.addExact(tree.knownBytes, size);
++            }
++        }
++        for (Entry entry : directories)
++            listTree(op, resolver, treeUri, entry.documentId, entry.relativePath + "/", depth + 1, tree);
++    }
++
++    private void receiveArchive(Operation op, Uri uri) throws IOException {
++        checkCancelled(op);
++        ContentResolver resolver = resolver();
++        File target = checkedStagingPath(op.path, ".saf-archives", "[a-f0-9]{32}\\.zip");
++        File parent = target.getParentFile();
++        File partial = new File(parent, target.getName() + ".part");
++        progress(op, "checking", 0, -1, true);
++        boolean created = false;
++        try {
++            long total;
++            long bytes;
++            try (AssetFileDescriptor fd = openRead(resolver, uri, op)) {
++                total = fd.getLength();
++                if (total > MAX_ARCHIVE_BYTES) throw new IOException("The backup archive exceeds 1 GiB.");
++                requireSpace(parent, Math.max(total, 0));
++                if (!partial.createNewFile()) throw new IOException("Archive staging file already exists.");
++                created = true;
++                try (InputStream input = fd.createInputStream();
++                     FileOutputStream output = new FileOutputStream(partial)) {
++                    bytes = transfer(op, input, output, new byte[BUFFER_BYTES], parent, 0, total, MAX_ARCHIVE_BYTES);
++                    if (total >= 0 && bytes != total) throw new IOException("Backup size changed while reading.");
++                    output.getFD().sync();
++                }
++            }
++            synchronized (gate) {
++                checkCancelled(op);
++                if (target.exists() || !partial.renameTo(target)) throw new IOException("Cannot publish staged archive.");
++                op.committed = true;
++            }
++            progress(op, "copying", bytes, total, true);
++        } catch (IOException | RuntimeException error) {
++            if (created) cleanLocal(partial, error);
++            throw error;
++        }
++        finish(op, "saf_completed", op.kind, target.getAbsolutePath());
++    }
++
++    private void sendArchive(Operation op, Uri uri) throws IOException {
++        ContentResolver resolver = resolver();
++        try {
++            checkCancelled(op);
++            File source = archiveSource(op.path);
++            long total = source.length();
++            if (total > MAX_ARCHIVE_BYTES) throw new IOException("The backup archive exceeds 1 GiB.");
++            long bytes;
++            try (InputStream input = new FileInputStream(source);
++                 AssetFileDescriptor fd = resolver.openAssetFileDescriptor(uri, "wt", op.signal)) {
++                if (fd == null) throw new IOException("The provider refused the destination.");
++                try (OutputStream output = fd.createOutputStream()) {
++                    bytes = transfer(op, input, output, new byte[BUFFER_BYTES], null, 0, total, MAX_ARCHIVE_BYTES);
++                    if (bytes != total) throw new IOException("Backup size changed while writing.");
++                    output.flush();
++                }
++            }
++            progress(op, "copying", bytes, total, true);
++            markCommitted(op);
++        } catch (IOException | RuntimeException error) {
++            try {
++                if (!DocumentsContract.deleteDocument(resolver, uri))
++                    throw new IOException("The provider refused to remove the unfinished export.");
++            } catch (IOException | RuntimeException cleanup) {
++                error.addSuppressed(new IOException("Check the destination for an unfinished export.", cleanup));
++            }
++            throw error;
++        }
++        finish(op, "saf_completed", op.kind, uri.toString());
++    }
++
++    private long transfer(Operation op, InputStream in, OutputStream out, byte[] buffer,
++                          File localVolume, long done, long total, long limit) throws IOException {
++        long copied = 0;
++        progress(op, "copying", done, total, false);
++        for (;;) {
++            checkCancelled(op);
++            int count = in.read(buffer);
++            checkCancelled(op);
++            if (count < 0) break;
++            if (count > limit - copied) throw new IOException("The backup archive exceeds 1 GiB.");
++            if (localVolume != null) requireSpace(localVolume, count);
++            out.write(buffer, 0, count);
++            copied = Math.addExact(copied, count);
++            progress(op, "copying", Math.addExact(done, copied), total, false);
++        }
++        return copied;
++    }
++
++    private static AssetFileDescriptor openRead(ContentResolver resolver, Uri uri, Operation op) throws IOException {
++        AssetFileDescriptor fd = resolver.openAssetFileDescriptor(uri, "r", op.signal);
++        if (fd == null) throw new IOException("The provider refused to open the document.");
++        return fd;
++    }
++
++    private ContentResolver resolver() throws IOException {
++        Context context = getContext();
++        if (context == null) throw new IOException("Android context unavailable.");
++        return context.getContentResolver();
++    }
++
++    private File externalRoot() throws IOException {
++        String path = getExternalFilesDirectory();
++        if (path.isEmpty()) throw new IOException("App-specific external storage unavailable.");
++        return new File(path).getCanonicalFile();
++    }
++
++    private File checkedStagingPath(String path, String scope, String namePattern) throws IOException {
++        File external = externalRoot();
++        File parent = new File(external, scope).getCanonicalFile();
++        File target = validateChildPath(path, parent, external, namePattern);
++        if (target.exists()) throw new IOException("Staging path already exists.");
++        if (!parent.isDirectory() && !parent.mkdirs()) throw new IOException("Cannot create staging parent.");
++        return target;
++    }
++
++    private File archiveSource(String path) throws IOException {
++        File external = externalRoot();
++        File parent = new File(external, ".saf-archives").getCanonicalFile();
++        File source = validateChildPath(path, parent, external, "[a-f0-9]{32}\\.zip");
++        if (!source.isFile()) throw new IOException("The staged ZIP does not exist.");
++        return source;
++    }
++
++    private static File validateChildPath(String path, File parent, File external, String namePattern)
++        throws IOException {
++        File raw = new File(path);
++        File canonical = raw.getCanonicalFile();
++        if (!raw.isAbsolute() || !inside(parent, external) || !parent.equals(canonical.getParentFile())
++            || !raw.getName().matches(namePattern) || !raw.getName().equals(canonical.getName()))
++            throw new IOException("Path outside the app staging area.");
++        return canonical;
++    }
++
++    private static boolean inside(File child, File parent) {
++        return child.getPath().startsWith(parent.getPath() + File.separator);
++    }
++
++    private static boolean validName(String name) {
++        return name != null && !name.isEmpty() && !name.equals(".") && !name.equals("..")
++            && name.indexOf('/') < 0 && name.indexOf('\\') < 0 && name.indexOf(0) < 0;
++    }
++
++    private static boolean hasReadGrant(ContentResolver resolver, Uri uri) {
++        for (UriPermission grant : resolver.getPersistedUriPermissions())
++            if (grant.isReadPermission() && grant.getUri().equals(uri)) return true;
++        return false;
++    }
++
++    private static void releaseGrant(ContentResolver resolver, Uri uri) {
++        try { resolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION); }
++        catch (RuntimeException ignored) { }
++    }
++
++    private static long available(File path) { return new StatFs(path.getPath()).getAvailableBytes(); }
++
++    private static void requireSpace(File path, long needed) throws NoSpace {
++        if (available(path) - RESERVE_BYTES < needed) throw new NoSpace();
++    }
++
++    private static boolean isNoSpace(Throwable error) {
++        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
++            if (cause instanceof ErrnoException && ((ErrnoException) cause).errno == OsConstants.ENOSPC)
++                return true;
++            if (cause.getMessage() != null && cause.getMessage().contains("ENOSPC")) return true;
++        }
++        return false;
++    }
++
++    private static void cleanLocal(File target, Exception original) {
++        try { deleteTree(target); }
++        catch (IOException | RuntimeException cleanup) {
++            original.addSuppressed(new IOException("Staging cleanup failed: " + target.getName(), cleanup));
++        }
++    }
++
++    private static void deleteTree(File file) throws IOException {
++        int mode;
++        try { mode = Os.lstat(file.getPath()).st_mode; }
++        catch (ErrnoException error) {
++            if (error.errno == OsConstants.ENOENT) return;
++            throw new IOException(error);
++        }
++        if (OsConstants.S_ISDIR(mode)) {
++            File[] children = file.listFiles();
++            if (children == null) throw new IOException("Cannot list staging path.");
++            for (File child : children) deleteTree(child);
++        }
++        if (!file.delete() && file.exists()) throw new IOException("Cannot delete " + file.getName());
++    }
++
++    private interface Work { void run() throws IOException; }
++
++    private static final class NoSpace extends IOException {
++        NoSpace() { super("Not enough free space (16 MiB reserved)."); }
++    }
++
++    private static final class Operation {
++        final int requestCode;
++        final String kind;
++        final String path;
++        final CancellationSignal signal = new CancellationSignal();
++        boolean pickerReturned;
++        volatile boolean cancelled;
++        boolean committed;
++        long lastProgress;
++
++        Operation(int requestCode, String kind, String path) {
++            this.requestCode = requestCode;
++            this.kind = kind;
++            this.path = path;
++        }
++    }
++
++    private static final class Tree {
++        final List<Entry> entries = new ArrayList<>();
++        final Set<String> ids = new HashSet<>();
++        long knownBytes;
++        boolean unknownSize;
++    }
++
++    private static final class Entry {
++        final String documentId;
++        final String relativePath;
++        final boolean directory;
++        final long size;
++
++        Entry(String documentId, String relativePath, boolean directory, long size) {
++            this.documentId = documentId;
++            this.relativePath = relativePath;
++            this.directory = directory;
++            this.size = size;
++        }
++    }
++}
+diff --git a/android/plugins/ome-saf/settings.gradle b/android/plugins/ome-saf/settings.gradle
+new file mode 100644
+index 0000000000000000000000000000000000000000..58e8f750258fa0ca4cad25973525ddbd7cfe1a9c
+--- /dev/null
++++ b/android/plugins/ome-saf/settings.gradle
+@@ -0,0 +1,23 @@
++pluginManagement {
++    resolutionStrategy {
++        eachPlugin {
++            if (requested.id.id == 'com.android.library') {
++                useModule("com.android.tools.build:gradle:${requested.version}")
++            }
++        }
++    }
++    repositories {
++        google()
++        mavenCentral()
++        gradlePluginPortal()
++    }
++}
++dependencyResolutionManagement {
++    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
++    repositories {
++        google()
++        mavenCentral()
++    }
++}
++rootProject.name = 'ome-saf'
++include ':saf'

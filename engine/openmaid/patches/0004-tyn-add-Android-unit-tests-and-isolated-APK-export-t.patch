@@ -1,0 +1,2205 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tyranor Next <tyranor@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 00:37:14 -0800
+Subject: [PATCH] tyn: add Android unit tests and isolated APK export tools
+
+
+diff --git a/android/tests/AndroidChineseTextTests.cs b/android/tests/AndroidChineseTextTests.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3580b3c5dd3791e10c46719abbe13194dbe1bd6a
+--- /dev/null
++++ b/android/tests/AndroidChineseTextTests.cs
+@@ -0,0 +1,139 @@
++using System.Text;
++using Ome.Android.Hosting;
++using Ome.Engine.Localization;
++using Ome.Engine.Sys4;
++using Ome.Engine.Text;
++
++public sealed class AndroidChineseTextTests
++{
++    // A string as the engine decodes the bytes a translation patched into a script.
++    private static string AsScriptString(string text, int codePage)
++    {
++        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
++        return Sys4TextEncoding.Strict.GetString(Encoding.GetEncoding(codePage).GetBytes(text));
++    }
++
++    [Theory]
++    [InlineData("因为现在还有很多人认为胸部小的女孩子比较好。")]
++    [InlineData("不要在意哦、美来酱……")]
++    [InlineData("贫乳美来")]
++    [InlineData("微软雅黑")]
++    [InlineData("获得了１００点经验值！")]
++    [InlineData("HP回复")]
++    // GBK beyond GB 2312: Japanese forms of kanji, and kana, as a partly translated label holds them.
++    [InlineData("中継点")]
++    [InlineData("どら焼き")]
++    [InlineData("「ーー队长，我们生死与共！！」")]
++    public void GbkBytesReadByTheEngineComeBackAsChinese(string chinese)
++        => Assert.Equal(chinese, AndroidChineseText.TryDecode(AsScriptString(chinese, 936)));
++
++    [Theory]
++    [InlineData("生ぬるい風に頬を撫でられた私は、焦燥の念を露わにした。")]
++    [InlineData("戦闘開始")]
++    [InlineData("飛翔の耳飾り")]
++    [InlineData("魔法、攻撃力、防御力。")]
++    [InlineData("ＭＳ ゴシック")]
++    [InlineData("「……そう」")]
++    [InlineData("神殿跡地")]
++    [InlineData("SYSTEM4.BIN")]
++    [InlineData("")]
++    public void JapaneseAndAsciiStringsStayAsTheyAre(string japanese)
++        => Assert.Null(AndroidChineseText.TryDecode(AsScriptString(japanese, 932)));
++
++    [Fact]
++    public void NumbersTheEngineBuildsInCp932SurviveInsideChinese()
++    {
++        string day = AsScriptString("１２", 932) + AsScriptString("日　星期一", 936);
++        Assert.Equal("１２日　星期一", AndroidChineseText.TryDecode(day));
++        // A number alone is no Chinese: it draws as the engine decoded it.
++        Assert.Null(AndroidChineseText.TryDecode(AsScriptString("１２", 932)));
++    }
++
++    [Fact]
++    public void TextWithCharactersNoScriptHoldsIsNotDecoded()
++        => Assert.Null(AndroidChineseText.TryDecode("这是中文"));
++
++    [Fact]
++    public void AScriptCountsAsTranslatedOnlyWhenChineseDominatesIt()
++    {
++        string[] chinese = Enumerable.Range(0, 20).Select(i => AsScriptString($"第{i}天的早晨，天气很好。", 936)).ToArray();
++        string[] japanese = Enumerable.Range(0, 20).Select(i => AsScriptString($"{i}日目の朝は晴れだった。", 932)).ToArray();
++
++        Assert.True(AndroidChineseText.IsTranslatedScript(chinese));
++        Assert.False(AndroidChineseText.IsTranslatedScript(japanese));
++        Assert.False(AndroidChineseText.IsTranslatedScript(chinese.Take(5)));
++        Assert.False(AndroidChineseText.IsTranslatedScript([.. chinese.Take(12), .. japanese]));
++    }
++
++    [Fact]
++    public void TheFilterLeavesCatalogTextAlone()
++    {
++        var presenter = new TextPresenter(new TextLanguage(AndroidChineseText.LanguageTag, []),
++                                          [new AndroidGbkTextFilter()]);
++        var site = new TextSite("SC0100", 0);
++
++        Assert.Equal("早上好。", presenter.Present(AsScriptString("早上好。", 936), site)?.Text);
++        Assert.Null(presenter.Present(AsScriptString("おはよう。", 932), site));
++        Assert.Null(new AndroidGbkTextFilter().Present(
++            new TextFilterInput(AsScriptString("早上好。", 936), "译文", "zh-hans", site, site,
++                                new Dictionary<string, string>())));
++    }
++
++    // Noto Sans JP at 24 pixels: ascent 28, cell 35, an ideograph from 20 rows above the baseline to 2 below.
++    [Fact]
++    public void AGlyphWithFontFileMetricsIsFittedIntoTheGameCell()
++    {
++        GlyphMask raw = Mask(originY: 20, height: 22, ascent: 28, cellHeight: 35);
++
++        GlyphMask fitted = AndroidGlyphMetrics.Fit(raw, 24);
++
++        Assert.Equal(24, fitted.CellHeight);
++        Assert.Equal(21, fitted.Ascent);
++        Assert.Equal(20, fitted.OriginY);
++        Assert.Equal(22, fitted.Height);
++        // The ink stays within the 24 rows the game gives the line.
++        Assert.True(fitted.Ascent - fitted.OriginY >= 0);
++        Assert.True(fitted.Ascent - fitted.OriginY + fitted.Height <= 24);
++    }
++
++    [Fact]
++    public void ADescenderIsCompressedRatherThanCutOff()
++    {
++        GlyphMask raw = Mask(originY: 13, height: 19, ascent: 28, cellHeight: 35);   // 'g': 6 rows below
++
++        GlyphMask fitted = AndroidGlyphMetrics.Fit(raw, 24);
++
++        Assert.Equal(13 + 3, fitted.Height);
++        Assert.Equal(13, fitted.OriginY);
++        Assert.All(Enumerable.Range(0, fitted.Height), row => Assert.Equal(16, fitted.Coverage.Span[row * fitted.Width]));
++    }
++
++    [Fact]
++    public void AGlyphAlreadyInTheCellIsUnchanged()
++    {
++        GlyphMask gdi = Mask(originY: 20, height: 22, ascent: 21, cellHeight: 24);
++        Assert.Same(gdi, AndroidGlyphMetrics.Fit(gdi, 24));
++    }
++
++    [Fact]
++    public void LooseBmpImagesUnderAgfNamesAreNoticed()
++    {
++        string root = Directory.CreateTempSubdirectory("ome-bmp-").FullName;
++        try
++        {
++            File.WriteAllBytes(Path.Combine(root, "SO001.AGF"), [(byte)'A', (byte)'C', (byte)'G', (byte)'F']);
++            File.WriteAllBytes(Path.Combine(root, "EMPTY.AGF"), []);
++            Assert.False(Ome.Engine.Hosting.AndroidGameLaunch.HasBmpImages([root]));
++            File.WriteAllBytes(Path.Combine(root, "so017.agf"), [(byte)'B', (byte)'M', 0, 0]);
++            Assert.True(Ome.Engine.Hosting.AndroidGameLaunch.HasBmpImages([Path.Combine(root, "none"), root]));
++        }
++        finally
++        {
++            Directory.Delete(root, recursive: true);
++        }
++    }
++
++    private static GlyphMask Mask(int originY, int height, int ascent, int cellHeight)
++        => new(4, height, 4, 0, originY, 24, 0, 24, cellHeight, Enumerable.Repeat((byte)16, 4 * height).ToArray(),
++               ascent);
++}
+diff --git a/android/tests/AndroidFfmpegNativeTests.cs b/android/tests/AndroidFfmpegNativeTests.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..941d131fb0a646a151aaa5a181ce936cd41f423f
+--- /dev/null
++++ b/android/tests/AndroidFfmpegNativeTests.cs
+@@ -0,0 +1,37 @@
++public sealed class AndroidFfmpegNativeTests
++{
++    [Fact]
++    public void AbiFourEnablesMedia()
++    {
++        Assert.True(AndroidFfmpegNative.TryGetAvailability(() => 4, out var reason));
++        Assert.Null(reason);
++    }
++
++    [Theory]
++    [InlineData(3u)]
++    [InlineData(5u)]
++    public void AbiMismatchDisablesMedia(uint abi)
++    {
++        Assert.False(AndroidFfmpegNative.TryGetAvailability(() => abi, out var reason));
++        Assert.Contains($"ABI {abi}; expected 4", reason);
++    }
++
++    [Fact]
++    public void AFailedLibraryLoadDisablesMediaWithADiagnostic()
++    {
++        Assert.False(AndroidFfmpegNative.TryGetAvailability(
++            () => throw new DllNotFoundException("missing test library"), out var reason));
++        Assert.Contains("libome_movie_ffmpeg.so", reason);
++        Assert.Contains("missing test library", reason);
++        Assert.Null(AndroidFfmpegNative.TryDecodeSound([], available: false, out var audioError));
++        Assert.Contains("ABI 4 is unavailable", audioError);
++    }
++
++    [Fact]
++    public void AMissingAbiEntryPointDisablesMedia()
++    {
++        Assert.False(AndroidFfmpegNative.TryGetAvailability(
++            () => throw new EntryPointNotFoundException("ome_movie_abi_version"), out var reason));
++        Assert.Contains("ome_movie_abi_version", reason);
++    }
++}
+diff --git a/android/tests/AndroidGameLibraryTests.cs b/android/tests/AndroidGameLibraryTests.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..85c64619517a2d49717e76eeeff86cc441123104
+--- /dev/null
++++ b/android/tests/AndroidGameLibraryTests.cs
+@@ -0,0 +1,148 @@
++using System.Buffers.Binary;
++using Ome.Engine.Hosting;
++
++namespace Ome.Android.Hosting;
++
++public sealed class AndroidGameLibraryTests : IDisposable
++{
++    private readonly string _root = Path.Combine(Path.GetTempPath(), $"ome-saf-{Guid.NewGuid():N}");
++
++    [Fact]
++    public void ImportsTwoGamesAndPersistsTheSelection()
++    {
++        var library = new AndroidGameLibrary(_root);
++        var bg0 = library.CommitImport(Stage(library, "S4IC415", "戦女神ZERO"));
++        var himegari = library.CommitImport(Stage(library, "S4IC422", "姫狩りダンジョンマイスター"));
++        Assert.Equal("himegari", himegari.Id);
++        Assert.Equal(["bg0", "himegari"], library.Rescan().Games.Select(game => game.Id));
++        Assert.Equal(himegari, library.Rescan().Active);
++        library.Select("bg0");
++        Assert.Equal(bg0, new AndroidGameLibrary(_root).Rescan().Active);
++    }
++
++    [Fact]
++    public void InsufficientSpaceKeepsThePreviousInstallation()
++    {
++        var library = new AndroidGameLibrary(_root);
++        var first = library.CommitImport(Stage(library, "S4IC415", "戦女神ZERO"));
++        Assert.Throws<IOException>(() => AndroidGameLibrary.CheckFreeSpace(AndroidGameLibrary.ReserveBytes + 1, 2));
++        Assert.Throws<IOException>(() => AndroidGameLibrary.CheckFreeSpace(-1, 0));
++        AndroidGameLibrary.CheckFreeSpace(AndroidGameLibrary.ReserveBytes + 2, 2);
++        Assert.Equal(first, library.Rescan().Active);
++    }
++
++    [Fact]
++    public void CancelledOrAbandonedCopyDoesNotPublishStaging()
++    {
++        var library = new AndroidGameLibrary(_root);
++        var previous = library.CommitImport(Stage(library, "S4IC415", "戦女神ZERO"));
++        string interrupted = Stage(library, "S4IC422", "姫狩りダンジョンマイスター", copiedBytes: 1);
++        using var cancelled = new CancellationTokenSource();
++        cancelled.Cancel();
++        Assert.Throws<OperationCanceledException>(() => library.CommitImport(interrupted, cancelled.Token));
++        library.DiscardImport(interrupted);
++        Assert.False(Directory.Exists(interrupted));
++        string abandoned = Stage(library, "S4IC422", "姫狩りダンジョンマイスター", copiedBytes: 1);
++        Assert.Empty(new AndroidGameLibrary(_root).RemoveAbandonedWork());
++        Assert.False(Directory.Exists(abandoned));
++        Assert.Equal(previous, library.Rescan().Active);
++    }
++
++    [Theory]
++    [InlineData(false)]
++    [InlineData(true)]
++    public void InvalidCatalogOrTruncatedArchiveIsRejected(bool corruptCatalog)
++    {
++        var library = new AndroidGameLibrary(_root);
++        var first = library.CommitImport(Stage(library, "S4IC415", "戦女神ZERO"));
++        string invalid = Stage(library, "S4IC422", "姫狩りダンジョンマイスター", copiedBytes: 1);
++        if (corruptCatalog) File.WriteAllBytes(Path.Combine(invalid, "SYS4INI.BIN"), [0xFF]);
++        Assert.Throws<InvalidDataException>(() => library.CommitImport(invalid));
++        library.DiscardImport(invalid);
++        Assert.Equal(first, library.Rescan().Active);
++        Assert.Single(library.Rescan().Games);
++    }
++
++    [Fact]
++    public void ReimportAndInvalidSelectPreserveAnExistingManagedCopy()
++    {
++        var library = new AndroidGameLibrary(_root);
++        var original = library.CommitImport(Stage(library, "S4IC415", "戦女神ZERO"));
++        string duplicate = Stage(library, "S4IC415", "戦女神ZERO", copiedBytes: 8);
++        Assert.Throws<IOException>(() => library.CommitImport(duplicate));
++        library.DiscardImport(duplicate);
++        Assert.Throws<InvalidDataException>(() => library.Select("missing"));
++        Assert.Equal(4, new FileInfo(Path.Combine(original.Root, "DATA.ALF")).Length);
++        Assert.Equal(original, library.Rescan().Active);
++    }
++
++    [Fact]
++    public void PointerPublicationFailureRollsBackTheMovedInstallation()
++    {
++        var library = new AndroidGameLibrary(_root);
++        string stage = Stage(library, "S4IC415", "戦女神ZERO");
++        Directory.CreateDirectory(Path.Combine(library.GamesDirectory, ".active-game"));
++        Assert.True(Record.Exception(() => library.CommitImport(stage)) is IOException or UnauthorizedAccessException);
++        Assert.True(Directory.Exists(stage));
++        Assert.False(Directory.Exists(Path.Combine(library.GamesDirectory, "bg0")));
++    }
++
++    [Fact]
++    public void DiscoveryCanBeSelectedAndItsFilesSurviveManagedDeletion()
++    {
++        string discovered = Path.Combine(_root, "shared");
++        Install(discovered, "S4IC422", "姫狩りダンジョンマイスター", 4);
++        var library = new AndroidGameLibrary(_root, [discovered]);
++        Assert.False(library.Select("himegari").Managed);
++        var bg0 = library.CommitImport(Stage(library, "S4IC415", "戦女神ZERO"));
++        Assert.Null(library.Remove(bg0.Id));
++        Assert.Null(library.Rescan().Active);
++        Assert.False(Directory.Exists(bg0.Root));
++        Assert.True(Directory.Exists(discovered));
++        Assert.Single(library.Rescan().Games);
++    }
++
++    [Fact]
++    public void RescanFindsNewSharedInstallsByCatalogIdentity()
++    {
++        string parent = Path.Combine(_root, "shared");
++        string bg0 = Path.Combine(parent, "bg0");
++        Install(bg0, "S4IC415", "戦女神ZERO", 4);
++        var library = new AndroidGameLibrary(_root, discoverRoots: () =>
++            AndroidGameLaunch.CandidateRoots([], new AndroidLaunchConfig(), _root, _root,
++                sharedGameDirectories: [Path.Combine(_root, "unavailable"), parent]));
++        Assert.Equal("bg0", Assert.Single(library.Rescan().Games).Id);
++
++        string newGame = Path.Combine(parent, "arbitrary-folder");
++        Install(newGame, "S4IC422", "姫狩りダンジョンマイスター", 4);
++        Directory.CreateDirectory(Path.Combine(parent, "unrelated"));
++
++        var snapshot = library.Rescan();
++        Assert.Equal(["bg0", "himegari"], snapshot.Games.Select(game => game.Id));
++        Assert.Empty(snapshot.Warnings);
++        Assert.Equal(newGame, library.Select("himegari").Root);
++        Assert.Equal("himegari", library.Rescan().Active?.Id);
++    }
++
++    private static string Stage(AndroidGameLibrary library, string magic, string title, int copiedBytes = 4)
++    {
++        string stage = library.NewImportPath();
++        Install(stage, magic, title, copiedBytes);
++        return stage;
++    }
++
++    private static void Install(string root, string magic, string title, int copiedBytes)
++    {
++        Directory.CreateDirectory(root);
++        byte[] expanded = SyntheticCatalog.Expanded([], fileNames: ["SYSTEM4.BIN"]);
++        const int bootSizeOffset = 4 + 256 + 4 + 76;
++        BinaryPrimitives.WriteUInt32LittleEndian(expanded.AsSpan(bootSizeOffset, 4), 4);
++        File.WriteAllBytes(Path.Combine(root, "SYS4INI.BIN"), SyntheticCatalog.Wrap(expanded, magic, title));
++        File.WriteAllBytes(Path.Combine(root, "DATA.ALF"), new byte[copiedBytes]);
++    }
++
++    public void Dispose()
++    {
++        if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);
++    }
++}
+diff --git a/android/tests/AndroidGenericGameTests.cs b/android/tests/AndroidGenericGameTests.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3e3b35c1452cc7ee67270b3fa42c3ed55491a427
+--- /dev/null
++++ b/android/tests/AndroidGenericGameTests.cs
+@@ -0,0 +1,178 @@
++using System.Buffers.Binary;
++using Ome.Android.Hosting;
++using Ome.Engine.Hosting;
++using Ome.Engine.Profiles;
++
++/// <summary>Discovery knows installs by their files and the engine's profile registry, never by folder names.</summary>
++public sealed class AndroidGenericGameTests : IDisposable
++{
++    private readonly string _root = Directory.CreateTempSubdirectory("ome-generic-").FullName;
++
++    [Fact]
++    public void EveryRegisteredGameIsDiscoveredUnderAnyFolderName()
++    {
++        string shared = Path.Combine(_root, "shared");
++        string[] names = ["游戏", "ゲーム フォルダ", "My Game (v1.02)", "戰女神：真實".Replace("：", "-")];
++        var profiles = GameProfileRegistry.BuiltIn.Profiles;
++        for (int i = 0; i < profiles.Length; i++)
++        {
++            GameCatalogIdentity identity = profiles[i].CatalogIdentities[0];
++            Install(Path.Combine(shared, $"{names[i % names.Length]}-{i}"), identity.CatalogRevision, identity.Title,
++                    profiles[i].NaturalBootScript, catalogName: i % 2 == 0 ? "sys4ini.bin" : "Sys4Ini.Bin");
++        }
++
++        var snapshot = Library(shared).Rescan();
++
++        Assert.Equal(profiles.Select(profile => profile.Id), snapshot.Games.Select(game => game.Id));
++        Assert.Empty(snapshot.Warnings);
++        Assert.Empty(snapshot.Unsupported);
++    }
++
++    [Fact]
++    public void AnInstallOneLevelDownAndTheSharedFolderItselfAreFound()
++    {
++        string nested = Path.Combine(_root, "shared-a");
++        Install(Path.Combine(nested, "下载合集", "inner"), "S4IC415", "戦女神ZERO");
++        string itself = Path.Combine(_root, "shared-b");
++        Install(itself, "S4IC422", "姫狩りダンジョンマイスター");
++
++        var snapshot = Library(nested, itself).Rescan();
++
++        Assert.Equal(["bg0", "himegari"], snapshot.Games.Select(game => game.Id));
++    }
++
++    [Fact]
++    public void AnUnregisteredGameIsListedWithItsCatalogSignature()
++    {
++        string shared = Path.Combine(_root, "shared");
++        Install(Path.Combine(shared, "新作"), "S4IC499", "まだ無いゲーム");
++        Install(Path.Combine(shared, "demo"), "S4IC415", "戦女神ZERO 体験版");
++
++        var snapshot = Library(shared).Rescan();
++
++        Assert.Empty(snapshot.Games);
++        Assert.Equal(["S4IC415", "S4IC499"], snapshot.Unsupported.Select(game => game.CatalogRevision).Order());
++        AndroidUnsupportedGame unknown = snapshot.Unsupported.Single(game => game.CatalogRevision == "S4IC499");
++        Assert.Contains("S4IC499 / まだ無いゲーム", unknown.Reason);
++        Assert.Contains("已登记", unknown.Reason);
++        // Same catalog revision, other title: name the registered game without running it as that game.
++        Assert.Contains("bg0", snapshot.Unsupported.Single(game => game.CatalogRevision == "S4IC415").Reason);
++    }
++
++    [Fact]
++    public void AStartupScanReportsAnUnregisteredGameAndContinues()
++    {
++        string unknown = Path.Combine(_root, "unknown");
++        Install(unknown, "S4IC499", "まだ無いゲーム");
++        string known = Path.Combine(_root, "known");
++        Install(known, "S4IC415", "戦女神ZERO");
++        var reports = new List<(string Path, string Reason)>();
++        var rejected = new List<GameCatalogIdentity>();
++
++        var install = AndroidGameLaunch.FindInstall([], new AndroidLaunchConfig(), [unknown, known],
++            (path, reason) => reports.Add((path, reason)), unsupported: error => rejected.Add(error.Identity));
++
++        Assert.Equal(known, install?.Root);
++        Assert.Equal("S4IC499", Assert.Single(rejected).CatalogRevision);
++        Assert.Contains("引擎尚未登记", reports[0].Reason);
++    }
++
++    [Fact]
++    public void TwoCopiesOfOneGameAreBothListedAndSelectionKeepsTheFolder()
++    {
++        string shared = Path.Combine(_root, "shared");
++        Install(Path.Combine(shared, "original"), "S4IC438", "創刻のアテリアル");
++        Install(Path.Combine(shared, "translated"), "S4IC438", "創刻のアテリアル");
++        var library = Library(shared);
++
++        var games = library.Rescan().Games;
++        Assert.Equal(["arterial", "arterial"], games.Select(game => game.Id));
++        library.Select(games[1]);
++
++        Assert.Equal(Path.Combine(shared, "translated"), library.Rescan().Active?.Root);
++    }
++
++    [Fact]
++    public void OneFolderSeenThroughTwoPathsIsListedOnce()
++    {
++        // A shared folder mounted twice: same folder name and the same catalog file.
++        string first = Path.Combine(_root, "mount-a", "game");
++        string second = Path.Combine(_root, "mount-b", "game");
++        Install(first, "S4IC415", "戦女神ZERO");
++        Install(second, "S4IC415", "戦女神ZERO");
++        File.SetLastWriteTimeUtc(Path.Combine(second, "SYS4INI.BIN"),
++                                 File.GetLastWriteTimeUtc(Path.Combine(first, "SYS4INI.BIN")));
++
++        var snapshot = Library(Path.Combine(_root, "mount-a"), Path.Combine(_root, "mount-b")).Rescan();
++
++        Assert.Equal(first, Assert.Single(snapshot.Games).Root);
++    }
++
++    [Fact]
++    public void TheOriginalTextChoiceIsKeptPerGame()
++    {
++        var library = Library();
++        Assert.False(library.UsesOriginalText("arterial"));
++        library.SetOriginalText("arterial", true);
++        Assert.True(Library().UsesOriginalText("arterial"));
++        Assert.False(library.UsesOriginalText("bg0"));
++        library.SetOriginalText("arterial", false);
++        Assert.False(library.UsesOriginalText("arterial"));
++    }
++
++    // 4:3 and 16:9 canvases on phone, tablet, 16:9 and portrait-narrow screens.
++    [Theory]
++    [InlineData(800, 600, 2800, 1264)]
++    [InlineData(1024, 576, 2800, 1264)]
++    [InlineData(1024, 576, 1920, 1080)]
++    [InlineData(1280, 720, 1280, 720)]
++    [InlineData(1920, 1080, 2000, 1200)]
++    [InlineData(800, 600, 1024, 768)]
++    [InlineData(1280, 720, 2560, 1080)]
++    [InlineData(640, 480, 854, 480)]
++    public void TheCanvasIsCentredAndTheShortcutColumnsNeverCoverIt(int logicalWidth, int logicalHeight,
++                                                                    int screenWidth, int screenHeight)
++    {
++        var canvas = AndroidStageLayout.Canvas(screenWidth, screenHeight, logicalWidth, logicalHeight);
++
++        Assert.Equal((double)logicalWidth / logicalHeight, canvas.Width / canvas.Height, 3);
++        Assert.Equal(screenWidth / 2.0, canvas.X + canvas.Width / 2, 3);
++        Assert.Equal(screenHeight / 2.0, canvas.Y + canvas.Height / 2, 3);
++        Assert.True(canvas.TryMap(canvas.X, canvas.Y, out var first));
++        Assert.Equal(new AndroidPoint(0, 0), first);
++        Assert.True(canvas.TryMap(canvas.X + canvas.Width - 0.001, canvas.Y + canvas.Height - 0.001, out var last));
++        Assert.Equal(new AndroidPoint(logicalWidth - 1, logicalHeight - 1), last);
++
++        foreach (bool right in new[] { false, true })
++        foreach (var button in AndroidStageLayout.Column(canvas, screenWidth, screenHeight, 5, right))
++        {
++            Assert.True(button.Width > 0 && button.Height > 0);
++            Assert.True(button.X >= 0 && button.X + button.Width <= screenWidth);
++            Assert.True(button.Y >= 0 && button.Y + button.Height <= screenHeight + 0.001);
++            Assert.True(right ? button.X >= canvas.X + canvas.Width - 0.001 : button.X + button.Width <= canvas.X + 0.001);
++        }
++    }
++
++    private AndroidGameLibrary Library(params string[] sharedDirectories)
++    {
++        string external = Path.Combine(_root, "external");
++        return new AndroidGameLibrary(external, discoverRoots: () => AndroidGameLaunch.CandidateRoots(
++            [], new AndroidLaunchConfig(), external, _root, sharedGameDirectories: sharedDirectories));
++    }
++
++    private static void Install(string root, string revision, string title, string bootScript = "SYSTEM4.BIN",
++                                string catalogName = "SYS4INI.BIN")
++    {
++        Directory.CreateDirectory(root);
++        byte[] expanded = SyntheticCatalog.Expanded([], fileNames: [bootScript]);
++        const int bootSizeOffset = 4 + 256 + 4 + 76;
++        BinaryPrimitives.WriteUInt32LittleEndian(expanded.AsSpan(bootSizeOffset, 4), 4);
++        File.WriteAllBytes(Path.Combine(root, catalogName), SyntheticCatalog.Wrap(expanded, revision, title));
++        File.WriteAllBytes(Path.Combine(root, "DATA.ALF"), new byte[4]);
++    }
++
++    public void Dispose()
++    {
++        if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);
++    }
++}
+diff --git a/android/tests/AndroidHeadlessMovieTests.cs b/android/tests/AndroidHeadlessMovieTests.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9dbe9e9cf82164411583f184dc28b6384b4e0e06
+--- /dev/null
++++ b/android/tests/AndroidHeadlessMovieTests.cs
+@@ -0,0 +1,81 @@
++using System.Diagnostics;
++using Ome.Engine.Diagnostics;
++using Ome.Engine.Hosting;
++using Ome.Engine.Model;
++using Ome.Engine.Natives;
++using Ome.Engine.Sys4;
++using Ome.Engine.Vm;
++
++/// <summary>
++/// The headless movie regression for the Android shell (bg0): <see cref="Movies.Headless"/> resolves no payload, so op
++/// 0x20f's modal movie must return at once and the run must go on to the next opcode instead of parking the engine
++/// thread in <see cref="InputAndWaits.PlayModalMovieToSurface"/>.
++/// </summary>
++public sealed class AndroidHeadlessMovieTests
++{
++    private const int Surface = 42;
++
++    [Fact]
++    public void AHeadlessModalMovieWithNoPayloadReturnsAtOnceAndLeavesTheSurfaceAlone()
++    {
++        var clock = new FrameClock();
++        using var locator = new PageLocatorState("BG0", null);
++        var natives = CreateNatives(locator, clock);
++        natives.Graphics.CreateSurface(Surface, 320, 240);
++        byte[] before = natives.Graphics.SurfacePixels(Surface)!.Pixels.ToArray();
++
++        var elapsed = Stopwatch.StartNew();
++        natives.Waits.PlayModalMovieToSurface(0x335f, Surface, 4);
++        elapsed.Stop();
++
++        Assert.False(natives.Waits.IsModalMovieWaiting);
++        Assert.False(natives.Movies.IsSurfaceActive(Surface));
++        Assert.Empty(natives.Movies.SurfaceDiagnostics());
++        // No decoder opened, so no frame was published over the surface the script had made.
++        Assert.Equal(before, natives.Graphics.SurfacePixels(Surface)!.Pixels);
++        Assert.True(elapsed.Elapsed < TimeSpan.FromSeconds(5),
++                    $"the headless modal movie parked for {elapsed.Elapsed}");
++    }
++
++    [Fact]
++    public void AScriptReachesTheOpcodeAfterAHeadlessModalMovie()
++    {
++        OpcodeTable table = OpcodeTableJson.LoadEmbedded();
++        static Operand I(long value) => new(0, value);
++        Script script = ScriptAssembler.Assemble(table, "BG0", new List<(int, Operand[])>
++        {
++            (0x1f8, [I(Surface), I(320), I(240), I(0)]),              // create-texture 42, 320x240
++            (0x20f, [I(0x335f), I(Surface), I(4)]),                   // modal movie, a service movie
++            (0x55, [new Operand(3, 0x1234), I(0x5678)]),              // set-global: the next opcode ran
++            (0x2, []),                                                // end
++        }, []);
++        var clock = new FrameClock();
++        using var locator = new PageLocatorState("BG0", null);
++        var natives = CreateNatives(locator, clock);
++        var vm = new VirtualMachine(script, table, natives.Waits, graphics: natives.Graphics, movies: natives.Movies);
++
++        var elapsed = Stopwatch.StartNew();
++        natives.Waits.RunEngine(() => vm.Run());
++        elapsed.Stop();
++
++        Assert.Equal("exit", vm.HaltReason);
++        Assert.Equal(0x5678L, vm.Globals[0x1234]);
++        Assert.False(natives.Waits.IsModalMovieWaiting);
++        Assert.Empty(natives.Movies.SurfaceDiagnostics());
++        Assert.True(elapsed.Elapsed < TimeSpan.FromSeconds(10),
++                    $"the script with a headless modal movie ran for {elapsed.Elapsed}");
++    }
++
++    private static (Graphics Graphics, Movies Movies, InputAndWaits Waits) CreateNatives(
++        PageLocatorState locator, FrameClock clock, Func<Graphics, Movies>? makeMovies = null)
++    {
++        var graphics = Graphics.Headless();
++        var movies = makeMovies?.Invoke(graphics) ?? Movies.Headless(graphics);
++        var skip = SkipAndAuto.WithSystemClock();
++        var audio = Audio.Silent(skip);
++        var waits = new InputAndWaits(skip, audio, new EngineTick(audio), graphics, movies,
++            ShellServices.Headless(), TextManager.Headless(graphics, skip), clock, locator,
++            synchronizeExplicitPresentation: false);
++        return (graphics, movies, waits);
++    }
++}
+diff --git a/android/tests/AndroidInputRouterTests.cs b/android/tests/AndroidInputRouterTests.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e365e14de73dd17767f77a876eb51e7cd984c86
+--- /dev/null
++++ b/android/tests/AndroidInputRouterTests.cs
+@@ -0,0 +1,118 @@
++using Ome.Engine.Hosting;
++
++public sealed class AndroidInputRouterTests
++{
++    private readonly List<(bool Down, AndroidPoint Position)> _buttons = [];
++    private readonly List<AndroidPoint> _moves = [];
++    private int _silentClears;
++
++    private AndroidInputRouter Router() => new(
++        (pressed, point) => _buttons.Add((pressed, point)), _moves.Add, () => _silentClears++);
++
++    [Fact]
++    public void AShortTapKeepsTheButtonHeldForExactly48Milliseconds()
++    {
++        var router = Router();
++        var point = new AndroidPoint(13, 42);
++
++        Assert.True(router.Press(0, point, 100));
++        router.Release(0, point, 101);
++        router.Tick(147);
++        Assert.Equal([(true, point)], _buttons);
++
++        router.Tick(148);
++        router.Tick(149);
++        Assert.Equal([(true, point), (false, point)], _buttons);
++    }
++
++    [Fact]
++    public void ConsecutiveShortTapsEachGetTheirOwnHold()
++    {
++        var router = Router();
++        var first = new AndroidPoint(5, 9);
++        var second = new AndroidPoint(30, 44);
++        router.Press(0, first, 0);
++        router.Release(0, first, 1);
++        router.Press(0, second, 2);
++        router.Release(0, second, 3);
++
++        router.Tick(48);
++        Assert.Equal([(true, first), (false, first)], _buttons);
++        router.Tick(49);
++        router.Tick(96);
++        Assert.Equal([(true, first), (false, first), (true, second)], _buttons);
++        router.Tick(97);
++        Assert.Equal((false, second), _buttons[^1]);
++    }
++
++    [Fact]
++    public void DragAndReleaseUseThePrimaryFingerAndTheLatestGameCoordinates()
++    {
++        var router = Router();
++        var primary = new AndroidPoint(3, 4);
++        var dragged = new AndroidPoint(6, 7);
++        Assert.True(router.Press(2, primary, 0));
++        Assert.False(router.Press(4, dragged, 1));
++        router.Drag(4, dragged, 2);
++        router.Release(4, dragged, 3);
++        router.Drag(2, dragged, 50);
++        router.Release(2, dragged, 51);
++        Assert.Equal([dragged], _moves);
++        Assert.Equal([(true, primary), (false, dragged)], _buttons);
++    }
++
++    [Theory]
++    [InlineData(true)]
++    [InlineData(false)]
++    public void CancellingOrReleasingInABlackBarDoesNotEmitAClickRelease(bool useCancel)
++    {
++        var router = Router();
++        var point = new AndroidPoint(40, 90);
++        Assert.False(router.Press(1, null, 0));
++        Assert.True(router.Press(2, point, 3));
++        if (useCancel) router.Cancel(2);
++        else router.Release(2, null, 9);
++        router.Tick(55);
++
++        Assert.Equal(1, _silentClears);
++        Assert.Equal([(true, point)], _buttons);
++        Assert.True(router.Press(3, point, 56));
++    }
++
++    [Fact]
++    public void PauseClearsADeferredRelease()
++    {
++        var router = Router();
++        var point = new AndroidPoint(22, 51);
++        router.Press(2, point, 0);
++        router.Release(2, point, 4);
++        router.Cancel();
++        router.Tick(500);
++        Assert.Equal([(true, point)], _buttons);
++        Assert.Equal(1, _silentClears);
++    }
++
++    [Theory]
++    [InlineData(239.999, 0, false, 0, 0)]
++    [InlineData(240, 0, true, 0, 0)]
++    [InlineData(960, 540, true, 400, 300)]
++    [InlineData(1679.999, 1079.999, true, 799, 599)]
++    [InlineData(1680, 540, false, 0, 0)]
++    [InlineData(999, 1080, false, 0, 0)]
++    public void WideWindowMapsOnlyTheCenteredGameCanvas(double x, double y, bool inside, int gameX, int gameY)
++    {
++        var rect = AndroidCanvasRect.Fit(1920, 1080, 800, 600);
++        Assert.Equal(inside, rect.TryMap(x, y, out var point));
++        Assert.Equal(new AndroidPoint(gameX, gameY), point);
++    }
++
++    [Fact]
++    public void TallWindowUsesTheSameMappingWithTopAndBottomBars()
++    {
++        var rect = AndroidCanvasRect.Fit(600, 800, 800, 600);
++        Assert.False(rect.TryMap(300, 174, out _));
++        Assert.True(rect.TryMap(300, 400, out var point));
++        Assert.Equal(new AndroidPoint(400, 300), point);
++        Assert.False(rect.TryMap(300, 625, out _));
++    }
++}
+diff --git a/android/tests/AndroidLaunchTests.cs b/android/tests/AndroidLaunchTests.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..15c83a600c66e54f67b8bc2cedd0166588bbeb56
+--- /dev/null
++++ b/android/tests/AndroidLaunchTests.cs
+@@ -0,0 +1,406 @@
++using System.Buffers.Binary;
++using System.Text.Json;
++using Ome.Engine.Hosting;
++using Ome.Engine.Sys4;
++
++/// <summary>
++/// The Android launch contract (bg0 on a device): the launch config the shell hands the engine, the argument list the
++/// engine is started with, the roots it may look for the install in, the catalog that marks one, and the archive check
++/// that runs before a headless launch. No installed game is touched: every root here is a synthetic install.
++/// </summary>
++public sealed class AndroidLaunchTests
++{
++    // ---- AndroidLaunchConfig.Parse: camelCase gameRoot and noMods, mods off unless the config says otherwise ----
++
++    [Fact]
++    public void AnEmptyConfigKeepsTheRootUnsetAndModsOff()
++    {
++        AndroidLaunchConfig config = AndroidLaunchConfig.Parse("{}");
++
++        Assert.Null(config.GameRoot);
++        Assert.True(config.NoMods);
++    }
++
++    [Fact]
++    public void TheConfigReadsItsCamelCaseFields()
++    {
++        AndroidLaunchConfig config = AndroidLaunchConfig.Parse(
++            """{"gameRoot":"/sdcard/Android/data/ome/files/games/bg0","noMods":false}""");
++
++        Assert.Equal("/sdcard/Android/data/ome/files/games/bg0", config.GameRoot);
++        Assert.False(config.NoMods);
++        Assert.True(config.TouchControls);
++        Assert.False(config.TynHost);
++    }
++
++    [Fact]
++    public void TheConfigReadsTyranorHostOptions()
++    {
++        AndroidLaunchConfig config = AndroidLaunchConfig.Parse(
++            """{"gameRoot":"/storage/emulated/0/Games/bg0","touchControls":false,"tynHost":true,"chineseText":"on","language":"zh-hans"}""");
++
++        Assert.Equal("/storage/emulated/0/Games/bg0", config.GameRoot);
++        Assert.False(config.TouchControls);
++        Assert.True(config.TynHost);
++        Assert.Equal(AndroidLaunchConfig.ChineseOn, config.ChineseText);
++        Assert.Equal("zh-hans", config.Language);
++    }
++
++    [Fact]
++    public void AMissingNoModsMeansModsOff()
++    {
++        AndroidLaunchConfig config = AndroidLaunchConfig.Parse("""{"gameRoot":"/games/bg0"}""");
++
++        Assert.Equal("/games/bg0", config.GameRoot);
++        Assert.True(config.NoMods);
++    }
++
++    [Theory]
++    [InlineData("{")]
++    [InlineData("")]
++    [InlineData("""{"noMods":"yes"}""")]
++    [InlineData("""{"gameRoot":5}""")]
++    [InlineData("""{"gameRoot":true,"noMods":1}""")]
++    public void MalformedJsonAndInvalidTypesAreRejected(string json)
++        => Assert.Throws<JsonException>(() => AndroidLaunchConfig.Parse(json));
++
++    // ---- AndroidGameLaunch.BuildArguments: selected root rewritten in, mods off by default ----
++
++    [Fact]
++    public void AnEmptyCommandLineGetsTheSelectedRootAndNoMods()
++    {
++        string root = SyntheticRoot("selected");
++
++        string[] arguments = AndroidGameLaunch.BuildArguments([], new AndroidLaunchConfig(), root);
++
++        Assert.Equal(root, OptionValue(arguments, "--game-root"));
++        Assert.Equal(1, Count(arguments, "--game-root"));
++        Assert.Equal(1, Count(arguments, "--no-mods"));
++    }
++
++    [Fact]
++    public void ACliGameRootIsRewrittenToTheSelectedRoot()
++    {
++        string firstCliRoot = SyntheticRoot("cli");
++        string lastCliRoot = SyntheticRoot("cli-last");
++        string configured = SyntheticRoot("configured");
++        string selected = SyntheticRoot("selected");
++
++        string[] arguments = AndroidGameLaunch.BuildArguments(
++            ["--scene", "SYSTEM4", "--game-root", firstCliRoot, "--no-mods",
++             "--game-root", lastCliRoot, "--profile", "bg0"],
++            new AndroidLaunchConfig(configured, NoMods: false), selected);
++
++        // Any --game-root becomes the one the resolution selected; the command line's own --no-mods stands.
++        Assert.Equal(selected, OptionValue(arguments, "--game-root"));
++        Assert.Equal(1, Count(arguments, "--game-root"));
++        Assert.DoesNotContain(firstCliRoot, arguments);
++        Assert.DoesNotContain(lastCliRoot, arguments);
++        Assert.DoesNotContain(configured, arguments);
++        Assert.Equal(["--scene", "SYSTEM4", "--profile", "bg0"], WithoutLaunchOptions(arguments));
++        Assert.Equal(1, Count(arguments, "--no-mods"));
++    }
++
++    [Fact]
++    public void ModsOffIsInsertedOnceAndTheConfigCanAllowMods()
++    {
++        string root = SyntheticRoot("selected");
++
++        Assert.Equal(1, Count(AndroidGameLaunch.BuildArguments([], new AndroidLaunchConfig(), root), "--no-mods"));
++        Assert.Equal(0, Count(AndroidGameLaunch.BuildArguments(
++            [], new AndroidLaunchConfig(NoMods: false), root), "--no-mods"));
++        // The command line's own --no-mods outranks a config that allows mods, and is not duplicated.
++        Assert.Equal(1, Count(AndroidGameLaunch.BuildArguments(
++            ["--no-mods"], new AndroidLaunchConfig(NoMods: false), root), "--no-mods"));
++        Assert.Equal(1, Count(AndroidGameLaunch.BuildArguments(
++            ["--no-mods"], new AndroidLaunchConfig(), root), "--no-mods"));
++    }
++
++    // ---- AndroidGameLaunch.CandidateRoots: last CLI root, then config, then external/games/*, then shared ----
++
++    [Fact]
++    public void CandidateRootsOrderTheCliRootThenTheConfigThenTheExternalFolderThenSharedRoots()
++    {
++        using var tree = new TempDirectory();
++        string work = tree.Root;
++        string cli = Directory.CreateDirectory(Path.Combine(work, "cli")).FullName;
++        string configured = Directory.CreateDirectory(Path.Combine(work, "configured")).FullName;
++        string external = Directory.CreateDirectory(Path.Combine(work, "external")).FullName;
++        string externalGame = Directory.CreateDirectory(Path.Combine(external, "games", "bg0")).FullName;
++        string sharedA = Directory.CreateDirectory(Path.Combine(work, "shared-a")).FullName;
++        string sharedB = Directory.CreateDirectory(Path.Combine(work, "shared-b")).FullName;
++
++        IReadOnlyList<string> roots = AndroidGameLaunch.CandidateRoots(
++            ["--scene", "SYSTEM4", "--game-root", cli],
++            new AndroidLaunchConfig(configured), external, work, [sharedA, sharedB]);
++
++        Assert.Equal([cli, configured, externalGame, sharedA, sharedB], roots);
++    }
++
++    [Fact]
++    public void TheLastCliGameRootWins()
++    {
++        using var tree = new TempDirectory();
++        string first = Directory.CreateDirectory(Path.Combine(tree.Root, "first")).FullName;
++        string second = Directory.CreateDirectory(Path.Combine(tree.Root, "second")).FullName;
++
++        IReadOnlyList<string> roots = AndroidGameLaunch.CandidateRoots(
++            ["--game-root", first, "--scene", "SYSTEM4", "--game-root", second],
++            new AndroidLaunchConfig(), externalFilesDirectory: null, tree.Root);
++
++        Assert.Equal(second, roots[0]);
++        Assert.DoesNotContain(first, roots);
++    }
++
++    [Fact]
++    public void RelativeRootsResolveAgainstTheWorkingDirectoryAndDuplicatesCollapse()
++    {
++        using var tree = new TempDirectory();
++        string work = tree.Root;
++        string game = Directory.CreateDirectory(Path.Combine(work, "games", "bg0")).FullName;
++        string external = Directory.CreateDirectory(Path.Combine(work, "external")).FullName;
++
++        IReadOnlyList<string> roots = AndroidGameLaunch.CandidateRoots(
++            ["--game-root", Path.Combine(".", "games", "bg0")],
++            new AndroidLaunchConfig(Path.Combine(work, "games", "bg0")),
++            external, work,
++            [game, Path.Combine(work, "games", "bg0")]);
++
++        // The same install named by the command line, the config and a shared root is one candidate.
++        Assert.Equal([game], roots);
++    }
++
++    [Fact]
++    public void AnUnconfiguredLaunchOffersOnlyExistingFoldersAndAnEmptyListOffersNone()
++    {
++        using var tree = new TempDirectory();
++
++        // No shared roots given: the shell's own device folders are searched, and any candidate is absolute.
++        IReadOnlyList<string> defaults = AndroidGameLaunch.CandidateRoots(
++            [], new AndroidLaunchConfig(), externalFilesDirectory: null, tree.Root);
++        Assert.All(defaults, root => Assert.True(Path.IsPathRooted(root)));
++
++        Assert.Empty(AndroidGameLaunch.CandidateRoots(
++            [], new AndroidLaunchConfig(), externalFilesDirectory: null, tree.Root, []));
++    }
++
++    [Fact]
++    public void OnlySharedRootsAreCandidatesWhenNothingElseIsConfigured()
++    {
++        using var tree = new TempDirectory();
++        string shared = Directory.CreateDirectory(Path.Combine(tree.Root, "shared")).FullName;
++
++        Assert.Equal([shared], AndroidGameLaunch.CandidateRoots(
++            [], new AndroidLaunchConfig(), externalFilesDirectory: null, tree.Root, [shared]));
++    }
++
++    [Fact]
++    public void ProbingSkipsIncompleteInstallsAndKeepsTheFirstReadableCatalog()
++    {
++        using var tree = new TempDirectory();
++        string missing = Path.Combine(tree.Root, "missing");
++        string truncated = Directory.CreateDirectory(Path.Combine(tree.Root, "truncated")).FullName;
++        string ready = Directory.CreateDirectory(Path.Combine(tree.Root, "bg0")).FullName;
++        string later = Path.Combine(tree.Root, "later");
++        byte[] directory = SyntheticCatalog.Expanded([], fileNames: ["SYSTEM4.BIN"]);
++        const int bootSizeOffset = 4 + 256 + 4 + 76; // archive count, archive name, file count, offset within row
++        BinaryPrimitives.WriteUInt32LittleEndian(directory.AsSpan(bootSizeOffset, 4), 4);
++        byte[] catalog = SyntheticCatalog.Wrap(directory, "S4IC415", "戦女神ZERO");
++        File.WriteAllBytes(Path.Combine(truncated, "SYS4INI.BIN"), catalog);
++        File.WriteAllBytes(Path.Combine(truncated, "DATA.ALF"), [0]);
++        File.WriteAllBytes(Path.Combine(ready, "sys4ini.bin"), catalog);
++        File.WriteAllBytes(Path.Combine(ready, "data.alf"), [0, 0, 0, 0]);
++        var checkedPaths = new List<(string Path, string Reason)>();
++
++        var selected = AndroidGameLaunch.FindInstall([], new AndroidLaunchConfig(), [missing, truncated, ready, later],
++            (path, reason) => checkedPaths.Add((path, reason)));
++
++        Assert.NotNull(selected);
++        Assert.Equal(ready, selected.Root);
++        Assert.Equal("S4IC415", selected.Catalog.Magic);
++        Assert.Contains("--no-mods", selected.Arguments);
++        Assert.Equal([missing, truncated, ready], checkedPaths.Select(probe => probe.Path));
++        Assert.Contains("DATA.ALF (required by SYSTEM4.BIN)", checkedPaths[1].Reason);
++    }
++
++    [Fact]
++    public void ScanKeepsAppendCatalogAndIgnoresAnEmptyData7Archive()
++    {
++        using var tree = new TempDirectory();
++        const string title = "戦女神ZERO";
++        const int recordSizeField = 4 + 256 + 4 + 76;
++        byte[] directory = SyntheticCatalog.Expanded([], fileNames: ["SYSTEM4.BIN"]);
++        BinaryPrimitives.WriteUInt32LittleEndian(directory.AsSpan(recordSizeField, 4), 4);
++        File.WriteAllBytes(Path.Combine(tree.Root, "SYS4INI.BIN"),
++            SyntheticCatalog.Wrap(directory, "S4IC415", title));
++        File.WriteAllBytes(Path.Combine(tree.Root, "DATA.ALF"), new byte[4]);
++
++        var (append, _) = Sys4AppendCatalogWriter.Write("S4AC415 ", title, 2, "DATA7.ALF",
++            [new Sys4AppendCatalogWriter.File("UNUSED.AGF", [])]);
++        File.WriteAllBytes(Path.Combine(tree.Root, "APPEND.AAI"), append);
++
++        var reports = new List<string>();
++        var install = AndroidGameLaunch.FindInstall([], new AndroidLaunchConfig(), [tree.Root],
++            (_, report) => reports.Add(report));
++        Assert.True(install != null, string.Join(Environment.NewLine, reports));
++        Assert.True(install.Catalog.AppendPacks.ContainsKey(2));
++        Assert.False(File.Exists(Path.Combine(tree.Root, "DATA7.ALF")));
++    }
++
++    [Fact]
++    public void CancellationStopsTheScanBeforeProbingAnyLocation()
++    {
++        Assert.Throws<OperationCanceledException>(() => AndroidGameLaunch.FindInstall(
++            [], new AndroidLaunchConfig(), [SyntheticRoot("cancelled")],
++            (_, _) => throw new InvalidOperationException("A cancelled scan visited a directory"),
++            new CancellationToken(canceled: true)));
++    }
++
++    // ---- AndroidGameLaunch.FindCatalog: the catalog whatever its case, read-only, and what a missing one reports ----
++
++    [Fact]
++    public void FindCatalogFindsTheCatalogWhateverItsCaseEvenWhenReadOnly()
++    {
++        using var tree = new TempDirectory();
++        string catalog = Path.Combine(tree.Root, "sys4ini.bin");
++        File.WriteAllBytes(catalog, [1, 2, 3]);
++        File.SetAttributes(catalog, FileAttributes.ReadOnly);
++
++        string found = AndroidGameLaunch.FindCatalog(tree.Root);
++
++        Assert.True(File.Exists(found));
++        Assert.Equal("SYS4INI.BIN", Path.GetFileName(found), ignoreCase: true);
++        Assert.Equal(Path.GetFullPath(tree.Root), Path.GetDirectoryName(Path.GetFullPath(found)));
++    }
++
++    [Fact]
++    public void FindCatalogReportsAMissingCatalogAndAMissingRoot()
++    {
++        using var tree = new TempDirectory();
++
++        Assert.Throws<FileNotFoundException>(() => AndroidGameLaunch.FindCatalog(tree.Root));
++        Assert.Throws<DirectoryNotFoundException>(
++            () => AndroidGameLaunch.FindCatalog(Path.Combine(tree.Root, "missing")));
++    }
++
++    // ---- AndroidGameLaunch.ValidateArchives: live rows only, read-only, ranges must fit the archive ----
++
++    [Fact]
++    public void ValidateArchivesAcceptsRangesThatFit()
++    {
++        using var tree = new TempDirectory();
++        File.WriteAllBytes(Path.Combine(tree.Root, "DATA.ALF"), new byte[8]);
++
++        AndroidGameLaunch.ValidateArchives(tree.Root,
++        [
++            new AssetEntry("A.AGF", "DATA.ALF", 0, 4),
++            new AssetEntry("B.AGF", "DATA.ALF", 4, 4),
++        ]);
++    }
++
++    [Fact]
++    public void ValidateArchivesOpensTheArchiveReadOnlyAndIgnoresItsNamesCase()
++    {
++        using var tree = new TempDirectory();
++        string archive = Path.Combine(tree.Root, "data.alf");
++        File.WriteAllBytes(archive, new byte[8]);
++        File.SetAttributes(archive, FileAttributes.ReadOnly);
++
++        // A write-open of the read-only archive would fail; the catalog's spelling of the name is not the file's.
++        AndroidGameLaunch.ValidateArchives(tree.Root, [new AssetEntry("A.AGF", "DATA.ALF", 0, 8)]);
++    }
++
++    [Theory]
++    [InlineData(4L, 8L)]     // the range runs past the end
++    [InlineData(16L, 1L)]    // the offset is past the end
++    public void ATruncatedArchiveIsRejected(long offset, long size)
++    {
++        using var tree = new TempDirectory();
++        File.WriteAllBytes(Path.Combine(tree.Root, "DATA.ALF"), new byte[8]);
++
++        Assert.Throws<InvalidDataException>(() => AndroidGameLaunch.ValidateArchives(
++            tree.Root, [new AssetEntry("A.AGF", "DATA.ALF", offset, size)]));
++    }
++
++    [Fact]
++    public void AMissingArchiveIsReported()
++    {
++        using var tree = new TempDirectory();
++
++        Assert.Throws<FileNotFoundException>(() => AndroidGameLaunch.ValidateArchives(
++            tree.Root, [new AssetEntry("A.AGF", "MISSING.ALF", 0, 4)]));
++    }
++
++    [Fact]
++    public void PlaceholdersAndEmptyRecordsAreNotChecked()
++    {
++        using var tree = new TempDirectory();
++
++        AndroidGameLaunch.ValidateArchives(tree.Root,
++        [
++            new AssetEntry("@", "DATA7.ALF", 0, 4, IsPlaceholder: true),
++            new AssetEntry("EMPTY.AGF", "NONE.ALF", 0, 0),
++            new AssetEntry("@", "NONE.ALF", 0, 0, IsPlaceholder: true),
++        ]);
++    }
++
++    [Fact]
++    public void Data7IsSkippedUntilItHasALiveRow()
++    {
++        using var tree = new TempDirectory();
++        var placeholder = new AssetEntry("@", "DATA7.ALF", 0, 4, IsPlaceholder: true);
++        var empty = new AssetEntry("EMPTY.AGF", "DATA7.ALF", 0, 0);
++
++        AndroidGameLaunch.ValidateArchives(tree.Root, [placeholder, empty]);
++
++        Assert.Throws<FileNotFoundException>(() => AndroidGameLaunch.ValidateArchives(
++            tree.Root, [placeholder, empty, new AssetEntry("MOVIE.AGF", "DATA7.ALF", 0, 4)]));
++    }
++
++    // ---- helpers ----
++
++    /// <summary>The last value an option is given, as the engine would read it.</summary>
++    private static string? OptionValue(IReadOnlyList<string> arguments, string name)
++    {
++        string? value = null;
++        for (int index = 0; index + 1 < arguments.Count; index++)
++            if (arguments[index] == name) value = arguments[++index];
++        return value;
++    }
++
++    private static int Count(IReadOnlyList<string> arguments, string value)
++        => arguments.Count(argument => argument == value);
++
++    /// <summary>The arguments without the launch options under test, so the rest's order can be compared.</summary>
++    private static string[] WithoutLaunchOptions(IReadOnlyList<string> arguments)
++    {
++        var rest = new List<string>();
++        for (int index = 0; index < arguments.Count; index++)
++        {
++            if (arguments[index] == "--game-root") { index++; continue; }
++            if (arguments[index] == "--no-mods") continue;
++            rest.Add(arguments[index]);
++        }
++        return [.. rest];
++    }
++
++    private static string SyntheticRoot(string name)
++        => Path.GetFullPath(Path.Combine(Path.GetTempPath(), "ome-android-" + name));
++
++    /// <summary>A directory a test builds a synthetic install in, removed with everything in it.</summary>
++    private sealed class TempDirectory : IDisposable
++    {
++        public string Root { get; } = Path.Combine(
++            Path.GetTempPath(), "ome-android-tests", Guid.NewGuid().ToString("N"));
++
++        public TempDirectory() => Directory.CreateDirectory(Root);
++
++        public void Dispose()
++        {
++            if (!Directory.Exists(Root)) return;
++            foreach (string file in Directory.EnumerateFiles(Root, "*", SearchOption.AllDirectories))
++                File.SetAttributes(file, FileAttributes.Normal);
++            Directory.Delete(Root, recursive: true);
++        }
++    }
++}
+diff --git a/android/tests/AndroidSaveArchiveTests.cs b/android/tests/AndroidSaveArchiveTests.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..06e6e74a505a98f61844dd0383c01ee29a522aba
+--- /dev/null
++++ b/android/tests/AndroidSaveArchiveTests.cs
+@@ -0,0 +1,53 @@
++using System.IO.Compression;
++using System.Security.Cryptography;
++using Ome.Android.Hosting;
++
++public sealed class AndroidSaveArchiveTests : IDisposable
++{
++    private readonly string _root = Directory.CreateTempSubdirectory("ome-saf-archive-").FullName;
++
++    [Fact]
++    public void BacksUpAndValidatesAnUnmodifiedCheckpoint()
++    {
++        string checkpoint = MakeSnapshot([7, 8, 9]);
++        string path = Path.Combine(_root, "out.zip");
++        AndroidSaveArchive.Create(checkpoint, "bg0", path);
++        Assert.Equal("bg0", AndroidSaveArchive.Validate(path));
++        using var archive = ZipFile.OpenRead(path);
++        Assert.Equal(3, archive.Entries.Count);
++        Assert.NotNull(archive.GetEntry("SAVE01.DAT"));
++    }
++
++    [Fact]
++    public void RejectsSameLengthCorruptionAndUnlistedZipEntries()
++    {
++        string checkpoint = MakeSnapshot([7, 8, 9]);
++        string path = Path.Combine(_root, "out.zip");
++        AndroidSaveArchive.Create(checkpoint, "bg0", path);
++
++        using (var archive = ZipFile.Open(path, ZipArchiveMode.Update))
++        {
++            archive.GetEntry("SAVE01.DAT")!.Delete();
++            using Stream changed = archive.CreateEntry("SAVE01.DAT").Open();
++            changed.Write([1, 2, 3]);
++        }
++        Assert.Throws<InvalidDataException>(() => AndroidSaveArchive.Validate(path));
++
++        string other = Path.Combine(_root, "other.zip");
++        AndroidSaveArchive.Create(checkpoint, "bg0", other);
++        using (var archive = ZipFile.Open(other, ZipArchiveMode.Update)) archive.CreateEntry("../extra");
++        Assert.Throws<InvalidDataException>(() => AndroidSaveArchive.Validate(other));
++    }
++
++    private string MakeSnapshot(byte[] payload)
++    {
++        string checkpoint = Directory.CreateDirectory(Path.Combine(_root, "checkpoint")).FullName;
++        File.WriteAllBytes(Path.Combine(checkpoint, "SAVE01.DAT"), payload);
++        string hash = Convert.ToHexStringLower(SHA256.HashData(payload));
++        File.WriteAllText(Path.Combine(checkpoint, "manifest.txt"),
++            $"OME-ANDROID-SAVE-SNAPSHOT 1\n{hash}\t{payload.Length}\tSAVE01.DAT\n");
++        return checkpoint;
++    }
++
++    public void Dispose() => Directory.Delete(_root, recursive: true);
++}
+diff --git a/android/tests/AndroidSaveRecoveryTests.cs b/android/tests/AndroidSaveRecoveryTests.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..663ad7bf6f049e7da2320a375023699c828864ee
+--- /dev/null
++++ b/android/tests/AndroidSaveRecoveryTests.cs
+@@ -0,0 +1,609 @@
++using Ome.Engine.Model;
++using Ome.Engine.Persistence;
++using System.IO.Compression;
++using System.Security.Cryptography;
++
++namespace Ome.Android.Hosting;
++
++/// <summary>
++/// The phone's save repair contract (<see cref="AndroidSaveRecovery"/>): a corrupt primary is restored from AGE's own
++/// native backup first, then from the newest complete checkpoint whose manifest and codecs still agree, while a valid
++/// primary is never rewritten. Every fixture here is a real native file built by the production codecs; faults are
++/// real files (truncated, garbage, half-written, missing), never mocks.
++/// </summary>
++public sealed class AndroidSaveRecoveryTests : IDisposable
++{
++    private static readonly NativeSystemTime Time = new(2026, 11, 0, 8, 12, 0, 0, 0);
++
++    private static readonly NativeSaveIdentity Identity =
++        new(NativeSaveMagic.S4SD, 0x4a343234, "bg0", 3, 10);
++
++    private readonly string _root = Directory.CreateTempSubdirectory("ome-android-recovery-").FullName;
++    private readonly List<string> _log = [];
++
++    private DirectoryNativeDatStore Store => new(_root, Identity);
++
++    private AndroidSaveRecovery Recovery => new(_root, Identity, _log.Add);
++
++    public void Dispose()
++    {
++        try { Directory.Delete(_root, recursive: true); }
++        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
++    }
++
++    // ---- shared SAVE.DAT / RT.DAT unaffected while valid ----
++
++    [Fact]
++    public void AValidPrimaryIsKeptByteForByte_AndItsOlderBackupIsLeftAlone()
++    {
++        byte[] primary = SharedFile(2);
++        byte[] backup = SharedFile(1);
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.SharedFileName), primary);
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.SharedBackupFileName), backup);
++
++        Recovery.Recover();
++
++        Assert.Equal(2, SharedCell());
++        Assert.Equal(primary, File.ReadAllBytes(PathOf(DirectoryNativeDatStore.SharedFileName)));
++        Assert.Equal(backup, File.ReadAllBytes(PathOf(DirectoryNativeDatStore.SharedBackupFileName)));
++        Assert.Empty(IsolatedFiles(DirectoryNativeDatStore.SharedFileName));
++    }
++
++    [Fact]
++    public void AValidPrimaryIsKept_EvenWhenTheBackupDoesNotValidate()
++    {
++        byte[] primary = SharedFile(2);
++        byte[] garbage = [0x13, 0x37, 0x00, 0x01, 0x02];
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.SharedFileName), primary);
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.SharedBackupFileName), garbage);
++
++        Recovery.Recover();
++
++        Assert.Equal(2, SharedCell());
++        Assert.Equal(garbage, File.ReadAllBytes(PathOf(DirectoryNativeDatStore.SharedBackupFileName)));
++        Assert.Empty(IsolatedFiles(DirectoryNativeDatStore.SharedFileName));
++    }
++
++    // ---- native backup fallback (AGE's own previous write) ----
++
++    [Fact]
++    public void ACorruptSharedPrimaryIsRestoredFromTheNativeBackup_AndTheBadCopyIsIsolated()
++    {
++        byte[] backup = SharedFile(7);
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.SharedBackupFileName), backup);
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.SharedFileName), Truncated(backup));
++
++        Recovery.Recover();
++
++        Assert.Equal(7, SharedCell());
++        Assert.Equal(backup, File.ReadAllBytes(PathOf(DirectoryNativeDatStore.SharedFileName)));
++        Assert.Single(IsolatedFiles(DirectoryNativeDatStore.SharedFileName));
++        Assert.Contains(_log, line => line.Contains("restored SAVE.DAT from SAVE.BAK"));
++    }
++
++    [Fact]
++    public void ACorruptReadTextPrimaryIsRestoredFromTheNativeBackup_AndTheBadCopyIsIsolated()
++    {
++        byte[] backup = ReadTextFile(0x11);
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.ReadTextBackupFileName), backup);
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.ReadTextFileName), Truncated(backup));
++
++        Recovery.Recover();
++
++        Assert.True(Store.LoadReadText()!.Records.ContainsKey(0x11));
++        Assert.Equal(backup, File.ReadAllBytes(PathOf(DirectoryNativeDatStore.ReadTextFileName)));
++        Assert.Single(IsolatedFiles(DirectoryNativeDatStore.ReadTextFileName));
++    }
++
++    [Fact]
++    public void AMissingPrimaryIsRestoredFromTheNativeBackup()
++    {
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.SharedBackupFileName), SharedFile(9));
++
++        Recovery.Recover();
++
++        Assert.Equal(9, SharedCell());
++        Assert.Empty(IsolatedFiles(DirectoryNativeDatStore.SharedFileName));
++    }
++
++    // ---- checkpoints and the newest complete verified snapshot ----
++
++    [Fact]
++    public void RepeatedCheckpointsAreBothComplete_AndTheNewestSnapshotIsUsed()
++    {
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.SharedFileName), SharedFile(1));
++        Recovery.Checkpoint();
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.SharedFileName), SharedFile(2));
++        Recovery.Checkpoint();
++
++        string[] versions = VersionDirectories();
++        Assert.Equal(2, versions.Length);
++        Assert.All(versions, version =>
++            Assert.True(File.Exists(Path.Combine(version, AndroidSaveRecovery.VersionManifestFileName))));
++
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.SharedFileName), [0xde, 0xad]);
++        Recovery.Recover();
++
++        Assert.Equal(2, SharedCell());
++        Assert.Single(IsolatedFiles(DirectoryNativeDatStore.SharedFileName));
++        Assert.Contains(_log, line => line.Contains("restored SAVE.DAT from"));
++    }
++
++    [Fact]
++    public void ADamagedNewestSnapshotIsSkippedForTheLastCompleteOne()
++    {
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.SharedFileName), SharedFile(1));
++        Recovery.Checkpoint();
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.SharedFileName), SharedFile(2));
++        Recovery.Checkpoint();
++
++        string newest = VersionDirectories()[^1];
++        File.WriteAllBytes(Path.Combine(newest, DirectoryNativeDatStore.SharedFileName), [0x00, 0x01]);
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.SharedFileName), [0xde, 0xad]);
++
++        Recovery.Recover();
++
++        Assert.Equal(1, SharedCell());
++        Assert.Contains(_log, line => line.Contains("is incomplete or damaged at SAVE.DAT"));
++    }
++
++    [Fact]
++    public void ReadTextIsRestoredFromASnapshotWhenBothNativeFilesFail()
++    {
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.ReadTextFileName), ReadTextFile(0x21));
++        Recovery.Checkpoint();
++
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.ReadTextFileName), [0x01, 0x02, 0x03]);
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.ReadTextBackupFileName), [0x04, 0x05]);
++
++        Recovery.Recover();
++
++        Assert.True(Store.LoadReadText()!.Records.ContainsKey(0x21));
++        Assert.Single(IsolatedFiles(DirectoryNativeDatStore.ReadTextFileName));
++    }
++
++    [Fact]
++    public void RecoverLeavesAFreshProfileEmpty()
++    {
++        Recovery.Recover();
++
++        Assert.False(File.Exists(PathOf(DirectoryNativeDatStore.SharedFileName)));
++        Assert.False(File.Exists(PathOf(DirectoryNativeDatStore.ReadTextFileName)));
++        Assert.Empty(Recovery.SetAsideUnreadable(NativeProfileFile.Shared));
++        Assert.Empty(Recovery.SetAsideUnreadable(NativeProfileFile.ReadText));
++    }
++
++    [Fact]
++    public void RecoverIsolatesAnUnreadablePrimary_WhenNoBackupOrSnapshotExists()
++    {
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.SharedFileName), [0xba, 0xad]);
++
++        Recovery.Recover();
++
++        Assert.False(File.Exists(PathOf(DirectoryNativeDatStore.SharedFileName)));
++        Assert.Single(IsolatedFiles(DirectoryNativeDatStore.SharedFileName));
++        Assert.Contains(_log, line => line.Contains("no valid backup or snapshot exists"));
++    }
++
++    [Fact]
++    public void AnInterruptedCaptureIsDiscarded_AndTheLastCompleteSnapshotIsKept()
++    {
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.SharedFileName), SharedFile(4));
++        Recovery.Checkpoint();
++
++        string staging = Path.Combine(
++            _root, AndroidSaveRecovery.RecoveryDirectoryName, "staging", "20260101-000000000-deadbeef");
++        Directory.CreateDirectory(staging);
++        File.WriteAllBytes(Path.Combine(staging, DirectoryNativeDatStore.SharedFileName), SharedFile(99));
++
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.SharedFileName), [0xba, 0xad]);
++        Recovery.Recover();
++
++        Assert.Equal(4, SharedCell());
++        Assert.Empty(Directory.GetDirectories(Path.Combine(
++            _root, AndroidSaveRecovery.RecoveryDirectoryName, "staging")));
++        Assert.Single(VersionDirectories());
++    }
++
++    [Fact]
++    public void ARepeatedWriteRepairedFromTheNativeBackupKeepsTheLastGoodSharedSave()
++    {
++        var store = new AndroidSaveStore(_root, Store, _log.Add);
++        store.SaveShared(SharedPayload(7), Time, 0);
++        store.SaveShared(SharedPayload(8), Time, 0);   // SAVE.DAT = 8, SAVE.BAK = 7
++        store.Checkpoint();
++
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.SharedFileName), [0xba, 0xad]);   // killed mid-write
++        store.Recover();
++
++        Assert.Equal(7, SharedCell());
++        Assert.Contains(_log, line => line.Contains("restored SAVE.DAT from SAVE.BAK"));
++    }
++
++    [Theory]
++    [InlineData(false, "SAVE.DAT", "SAVE.BAK")]
++    [InlineData(true, "RT.DAT", "RT.BAK")]
++    public void FailedBackupRotationKeepsThePrimaryAndAllowsRetry(bool readText, string primary, string backup)
++    {
++        var store = new AndroidSaveStore(_root, Store, _log.Add);
++        void Save(int marker)
++        {
++            if (readText)
++                store.SaveReadText(new ReadTextDatabaseSnapshot([new ReadTextScriptRecord((uint)marker, [0, 1])]));
++            else
++                store.SaveShared(SharedPayload(marker), Time, 0);
++        }
++
++        Save(7);
++        byte[] original = File.ReadAllBytes(PathOf(primary));
++        Directory.CreateDirectory(PathOf(backup));
++
++        Exception? failure = Record.Exception(() => Save(8));
++
++        Assert.True(failure is IOException or UnauthorizedAccessException, failure?.ToString());
++        Assert.Equal(original, File.ReadAllBytes(PathOf(primary)));
++        Assert.Empty(Directory.GetFiles(_root, primary + ".pending-*"));
++
++        Directory.Delete(PathOf(backup));
++        Save(8);
++        byte[] second = File.ReadAllBytes(PathOf(primary));
++        Assert.NotEqual(original, second);
++        Assert.Equal(original, File.ReadAllBytes(PathOf(backup)));
++        Save(9);
++        Assert.Equal(second, File.ReadAllBytes(PathOf(backup)));
++
++        // A torn primary must not rotate over the last good backup on the next write.
++        File.WriteAllBytes(PathOf(primary), [0xba, 0xad]);
++        Save(10);
++        Assert.Equal(second, File.ReadAllBytes(PathOf(backup)));
++    }
++
++    [Fact]
++    public void NativeBackupRecoveryWorksWhenTheSnapshotDirectoryIsUnavailable()
++    {
++        File.WriteAllBytes(PathOf(AndroidSaveRecovery.RecoveryDirectoryName), [0x00]);
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.SharedBackupFileName), SharedFile(7));
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.SharedFileName), [0xba, 0xad]);
++
++        Recovery.Recover();
++
++        Assert.Equal(7, SharedCell());
++        Assert.Single(IsolatedFiles(DirectoryNativeDatStore.SharedFileName));
++    }
++
++    // ---- numbered DAT/STH repair from the checkpoint ----
++
++    [Fact]
++    public void ADeletedNumberedSlotStaysDeletedAfterRestart()
++    {
++        SaveNumbered(3, 42);
++        Store.SaveNumberedThumbnail(3, Thumbnail());
++        Recovery.Checkpoint();
++        Assert.Equal(0, Store.DeleteNumberedPair(3));
++
++        Recovery.Recover();
++
++        Assert.False(Store.HasNumberedSave(3));
++        Assert.False(Store.HasNumberedThumbnail(3));
++        Assert.Single(VersionDirectories());
++    }
++
++    [Fact]
++    public void AnInterruptedNumberedWriteIsRestoredWithItsThumbnail()
++    {
++        byte[] thumbnail = Thumbnail();
++        SaveNumbered(3, 42);
++        Store.SaveNumberedThumbnail(3, thumbnail);
++        Recovery.Checkpoint();
++
++        // The kill: the container is torn and the thumbnail never fully reached disk.
++        File.WriteAllBytes(PathOf("SAVE03.DAT"), [0xba, 0xad]);
++        File.WriteAllBytes(PathOf("SAVE03.STH"), [0x42]);
++
++        Recovery.Recover();
++
++        Assert.Equal(42, NumberedMarker(3));
++        Assert.Equal(thumbnail, Store.LoadNumberedThumbnail(3));
++        Assert.Single(IsolatedFiles("SAVE03.DAT"));
++    }
++
++    [Fact]
++    public void AStaleWriteTemporaryIsNotTrusted_WhenTheNumberedSaveIsCorrupt()
++    {
++        SaveNumbered(3, 42);
++        Recovery.Checkpoint();
++
++        // Crash inside WriteReplacing: the half-written sibling survives and the target is torn.
++        byte[] stale = [0x00, 0x01, 0x02, 0x03];
++        File.WriteAllBytes(PathOf("SAVE03.DAT.tmp"), stale);
++        File.WriteAllBytes(PathOf("SAVE03.DAT"), [0xba, 0xad]);
++
++        Recovery.Recover();
++
++        Assert.Equal(42, NumberedMarker(3));
++        Assert.Equal(stale, File.ReadAllBytes(PathOf("SAVE03.DAT.tmp")));
++    }
++
++    [Fact]
++    public void OnlyTheCorruptThumbnailIsRestored_WhenTheSaveItselfStillValidates()
++    {
++        byte[] thumbnail = Thumbnail();
++        SaveNumbered(3, 42);
++        Store.SaveNumberedThumbnail(3, thumbnail);
++        Recovery.Checkpoint();
++
++        byte[] saved = File.ReadAllBytes(PathOf("SAVE03.DAT"));
++        File.WriteAllBytes(PathOf("SAVE03.STH"), [0x42]);
++
++        Recovery.Recover();
++
++        Assert.Equal(saved, File.ReadAllBytes(PathOf("SAVE03.DAT")));
++        Assert.Equal(thumbnail, Store.LoadNumberedThumbnail(3));
++    }
++
++    [Fact]
++    public void RestoringNumberedDataAlsoRestoresTheSameVersionsThumbnailAndSidecar()
++    {
++        byte[] thumbnail = Thumbnail();
++        SaveNumbered(3, 42);
++        Store.SaveNumberedThumbnail(3, thumbnail);
++        File.WriteAllText(PathOf("SAVE03.mods.toml"), "original");
++        Recovery.Checkpoint();
++
++        Store.SaveNumberedThumbnail(3, Thumbnail(0xc0));
++        File.WriteAllText(PathOf("SAVE03.mods.toml"), "newer");
++        File.WriteAllBytes(PathOf("SAVE03.DAT"), [0xba, 0xad]);
++        Recovery.Recover();
++
++        Assert.Equal(42, NumberedMarker(3));
++        Assert.Equal(thumbnail, Store.LoadNumberedThumbnail(3));
++        Assert.Equal("original", File.ReadAllText(PathOf("SAVE03.mods.toml")));
++    }
++
++    [Fact]
++    public void ACorruptThumbnailIsNotReplacedWithOneFromADifferentSave()
++    {
++        SaveNumbered(3, 42);
++        Store.SaveNumberedThumbnail(3, Thumbnail());
++        Recovery.Checkpoint();
++
++        SaveNumbered(3, 43);
++        File.WriteAllBytes(PathOf("SAVE03.STH"), [0xba, 0xad]);
++        Recovery.Recover();
++
++        Assert.Equal(43, NumberedMarker(3));
++        Assert.False(Store.HasNumberedThumbnail(3));
++        Assert.Single(IsolatedFiles("SAVE03.STH"));
++    }
++
++    [Fact]
++    public void AnUnreadableNumberedSaveWithNoSnapshotIsIsolated_NotLeftInPlace()
++    {
++        File.WriteAllBytes(PathOf("SAVE07.DAT"), [0xba, 0xad]);
++
++        Recovery.Recover();
++
++        Assert.False(File.Exists(PathOf("SAVE07.DAT")));
++        Assert.Single(IsolatedFiles("SAVE07.DAT"));
++        Assert.Contains(_log, line => line.Contains("SAVE07.DAT is unreadable and no snapshot has it"));
++    }
++
++    [Fact]
++    public void CheckpointSkipsFilesThatDoNotValidate_AndCapturesTheRest()
++    {
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.SharedFileName), SharedFile(5));
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.ReadTextFileName), ReadTextFile(0x21));
++        File.WriteAllBytes(PathOf("SAVE02.DAT"), [0xba, 0xad]);
++
++        Recovery.Checkpoint();
++
++        string captured = string.Join('\n',
++            File.ReadAllLines(Path.Combine(VersionDirectories()[0], AndroidSaveRecovery.VersionManifestFileName)));
++        Assert.Contains("\t" + DirectoryNativeDatStore.SharedFileName, captured);
++        Assert.Contains("\t" + DirectoryNativeDatStore.ReadTextFileName, captured);
++        Assert.DoesNotContain("\tSAVE02.DAT", captured);
++        Assert.Contains(_log, line => line.Contains("checkpoint skipped SAVE02.DAT"));
++    }
++
++    // ---- unique isolation ----
++
++    [Fact]
++    public void SetAsideUnreadableMovesThePrimaryAndItsBackupUnderNewNames()
++    {
++        byte[] primary = SharedFile(2);
++        byte[] backup = SharedFile(1);
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.SharedFileName), primary);
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.SharedBackupFileName), backup);
++
++        IReadOnlyList<string> moved = Recovery.SetAsideUnreadable(NativeProfileFile.Shared);
++
++        Assert.Equal(2, moved.Count);
++        Assert.All(moved, name => Assert.StartsWith("SAVE.", name));
++        Assert.Equal(primary, File.ReadAllBytes(PathOf(moved[0])));
++        Assert.Equal(backup, File.ReadAllBytes(PathOf(moved[1])));
++        Assert.False(File.Exists(PathOf(DirectoryNativeDatStore.SharedFileName)));
++        Assert.False(File.Exists(PathOf(DirectoryNativeDatStore.SharedBackupFileName)));
++    }
++
++    [Fact]
++    public void RepeatedIsolationInTheSameSecondGetsUniqueNames_AndLosesNoBytes()
++    {
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.ReadTextFileName), [0x01, 0x02, 0x03]);
++        IReadOnlyList<string> first = Recovery.SetAsideUnreadable(NativeProfileFile.ReadText);
++
++        File.WriteAllBytes(PathOf(DirectoryNativeDatStore.ReadTextFileName), [0x04, 0x05, 0x06]);
++        IReadOnlyList<string> second = Recovery.SetAsideUnreadable(NativeProfileFile.ReadText);
++
++        Assert.Single(first);
++        Assert.Single(second);
++        Assert.NotEqual(first[0], second[0]);
++        Assert.All(first.Concat(second), name => Assert.StartsWith("RT.DAT.unreadable-", name));
++        Assert.Equal(new byte[] { 0x01, 0x02, 0x03 }, File.ReadAllBytes(PathOf(first[0])));
++        Assert.Equal(new byte[] { 0x04, 0x05, 0x06 }, File.ReadAllBytes(PathOf(second[0])));
++    }
++
++    [Fact]
++    public void IsolationMovesNothingWhenTheProfileFilesAreAbsent()
++    {
++        Assert.Empty(Recovery.SetAsideUnreadable(NativeProfileFile.Shared));
++        Assert.Empty(Recovery.SetAsideUnreadable(NativeProfileFile.ReadText));
++    }
++
++    [Fact]
++    public void RestoreZipKeepsAPreRestoreCheckpointAndPublishesTheImportedSaveSet()
++    {
++        byte[] importedProfile = SharedFile(1);
++        File.WriteAllBytes(PathOf("SAVE.DAT"), importedProfile);
++        SaveNumbered(0, 100);
++        SaveNumbered(-1, 300);
++        File.WriteAllText(PathOf("SAVE00.mods.toml"), "imported");
++        string zip = PackageCheckpoint();
++
++        byte[] previousProfile = SharedFile(2);
++        File.WriteAllBytes(PathOf("SAVE.DAT"), previousProfile);
++        SaveNumbered(0, 200);
++        SaveNumbered(1, 201);
++        File.WriteAllText(PathOf("SAVE00.mods.toml"), "current");
++        File.WriteAllText(PathOf("SAVE00.modstate.json"), "stale");
++        var store = new AndroidSaveStore(_root, Store, _log.Add);
++        store.RestoreArchive(zip, "bg0");
++
++        Assert.Equal(1, SharedCell());
++        Assert.Equal(100, NumberedMarker(0));
++        Assert.Equal(201, NumberedMarker(1));
++        Assert.Equal(300, NumberedMarker(-1));
++        Assert.Equal("imported", File.ReadAllText(PathOf("SAVE00.mods.toml")));
++        Assert.False(File.Exists(PathOf("SAVE00.modstate.json")));
++        Assert.False(store.HasPendingArchiveRestore);
++        string[] versions = VersionDirectories();
++        Assert.Equal(3, versions.Length);
++        Assert.Equal(previousProfile, File.ReadAllBytes(Path.Combine(versions[^2], "SAVE.DAT")));
++        Assert.Equal(importedProfile, File.ReadAllBytes(Path.Combine(versions[^1], "SAVE.DAT")));
++    }
++
++    [Theory]
++    [InlineData("hash")]
++    [InlineData("container")]
++    [InlineData("payload")]
++    [InlineData("game")]
++    public void InvalidZipLeavesValidSavesAndCheckpointsUntouched(string damage)
++    {
++        File.WriteAllBytes(PathOf("SAVE.DAT"), SharedFile(7));
++        SaveNumbered(0, 100);
++        string checkpoint = Recovery.CaptureCheckpoint()!;
++        string zip = PathOf("restore.zip");
++        if (damage is "container" or "payload")
++        {
++            byte[] invalid = [1, 2, 3, 4];
++            if (damage == "payload") invalid = NativeSaveContainerCodec.Encode(invalid, Metadata());
++            string hash = Convert.ToHexStringLower(SHA256.HashData(invalid));
++            File.WriteAllBytes(Path.Combine(checkpoint, "SAVE00.DAT"), invalid);
++            File.WriteAllText(Path.Combine(checkpoint, "manifest.txt"),
++                $"{AndroidSaveRecovery.ManifestHeader}\n{hash}\t{invalid.Length}\tSAVE00.DAT\n");
++        }
++        AndroidSaveArchive.Create(checkpoint, damage == "game" ? "kamidori" : "bg0", zip);
++        if (damage == "hash")
++        {
++            using var archive = ZipFile.Open(zip, ZipArchiveMode.Update);
++            int length = (int)archive.GetEntry("SAVE00.DAT")!.Length;
++            archive.GetEntry("SAVE00.DAT")!.Delete();
++            using Stream changed = archive.CreateEntry("SAVE00.DAT").Open();
++            changed.Write(new byte[length]);
++        }
++        File.WriteAllBytes(PathOf("SAVE.DAT"), SharedFile(9));
++        SaveNumbered(0, 200);
++
++        Assert.Throws<InvalidDataException>(() => Recovery.RestoreArchive(zip, "bg0"));
++        Assert.Equal(9, SharedCell());
++        Assert.Equal(200, NumberedMarker(0));
++        Assert.Single(VersionDirectories());
++        Assert.False(Recovery.HasPendingArchiveRestore);
++    }
++
++    [Fact]
++    public void RecoveryReplaysAPublishedArchiveBeforeOpeningTheProfile()
++    {
++        File.WriteAllBytes(PathOf("SAVE.DAT"), SharedFile(1));
++        SaveNumbered(0, 100);
++        string zip = PackageCheckpoint();
++        File.WriteAllBytes(PathOf("SAVE.DAT"), SharedFile(2));
++        SaveNumbered(0, 200);
++        string pending = Directory.CreateDirectory(PathOf(".ome-recovery/pending-archive")).FullName;
++        AndroidSaveArchive.StageRestore(zip, "bg0", pending);
++
++        Recovery.Recover();
++
++        Assert.Equal(1, SharedCell());
++        Assert.Equal(100, NumberedMarker(0));
++        Assert.False(Directory.Exists(pending));
++        Assert.Equal(2, VersionDirectories().Length);
++    }
++
++    private string PackageCheckpoint()
++    {
++        string zip = PathOf("restore.zip");
++        AndroidSaveArchive.Create(Recovery.CaptureCheckpoint()!, "bg0", zip);
++        return zip;
++    }
++
++    // ---- native fixtures (real codecs, no mocks) ----
++
++    private static NativeSaveMetadata Metadata(uint accumulatedSeconds = 0)
++        => Identity.CreateMetadata(Time, accumulatedSeconds);
++
++    private static byte[] SharedPayload(int cell)
++        => SharedProfilePayloadCodec.Encode(
++            new SharedProfilePayload(integerCells: [new KeyValuePair<int, uint>(0x900, (uint)cell)]),
++            Metadata());
++
++    private static byte[] SharedFile(int cell)
++        => NativeSaveContainerCodec.Encode(SharedPayload(cell), Metadata());
++
++    private static byte[] ReadTextFile(uint scriptId)
++        => ReadTextDatabaseCodec.Encode(
++            new ReadTextDatabaseSnapshot([new ReadTextScriptRecord(scriptId, [0, 1])]), Identity);
++
++    private static byte[] Thumbnail(byte firstRed = 0x10)
++        => NumberedThumbnailCodec.Encode(new RgbaImage(2, 2,
++            [firstRed, 0x20, 0x30, 0xff, 0x40, 0x50, 0x60, 0xff,
++             0x70, 0x80, 0x90, 0xff, 0xa0, 0xb0, 0xc0, 0xff]));
++
++    private static byte[] Truncated(byte[] source) => source[..(source.Length / 2)];
++
++    private static NativeNumberedSaveState NumberedState(int marker)
++        => NativeNumberedSaveCodec.Empty([new NativeSavedScriptFrame(-1, 0x10, [], 8, -1)]) with
++        {
++            IntegerGlobals = [marker],
++        };
++
++    private void SaveNumbered(int slot, int marker)
++        => Store.SaveNumbered(slot, NativeNumberedSaveCodec.Encode(NumberedState(marker)), Time, 0);
++
++    private int NumberedMarker(int slot)
++    {
++        NativeSaveDocument document = Store.LoadNumbered(slot)!;
++        return NativeNumberedSaveCodec.Decode(
++            document.Payload, Identity.NumberedGfxRecordSize, Identity.NumberedSoundEffects).IntegerGlobals[0];
++    }
++
++    private int SharedCell()
++    {
++        NativeSaveDocument document = Store.LoadShared()!;
++        return (int)SharedProfilePayloadCodec.Decode(document.Payload, document.Metadata).IntegerCells[0x900];
++    }
++
++    // ---- filesystem helpers ----
++
++    private string PathOf(string name) => Path.Combine(_root, name);
++
++    private string[] IsolatedFiles(string name)
++        => Directory.GetFiles(_root, name + AndroidSaveRecovery.IsolatedMarker + "*");
++
++    private string[] VersionDirectories()
++    {
++        string root = Path.Combine(_root, AndroidSaveRecovery.RecoveryDirectoryName, "versions");
++        string[] directories = Directory.GetDirectories(root);
++        Array.Sort(directories, StringComparer.Ordinal);
++        return directories;
++    }
++}
+diff --git a/android/tests/Ome.Android.Tests.csproj b/android/tests/Ome.Android.Tests.csproj
+new file mode 100644
+index 0000000000000000000000000000000000000000..e497bbcc4faca7f73b195bf885bf74b063333c3e
+--- /dev/null
++++ b/android/tests/Ome.Android.Tests.csproj
+@@ -0,0 +1,20 @@
++<Project Sdk="Microsoft.NET.Sdk">
++  <PropertyGroup>
++    <TargetFramework>net10.0</TargetFramework>
++    <ImplicitUsings>enable</ImplicitUsings>
++    <Nullable>enable</Nullable>
++    <IsPackable>false</IsPackable>
++    <IsTestProject>true</IsTestProject>
++  </PropertyGroup>
++  <ItemGroup>
++    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.8.0" />
++    <PackageReference Include="xunit" Version="2.5.3" />
++    <PackageReference Include="xunit.runner.visualstudio" Version="2.5.3" />
++    <Using Include="Xunit" />
++    <ProjectReference Include="../hosting/Ome.Android.Hosting.csproj" />
++    <ProjectReference Include="../../engine/Ome.Engine.Vm/Ome.Engine.Vm.csproj" />
++    <ProjectReference Include="../../engine/Ome.Mods/Ome.Mods.csproj" />
++    <Compile Include="../../engine/Ome.Engine.Tests/SyntheticCatalog.cs" Link="SyntheticCatalog.cs" />
++    <Compile Include="../godot/AndroidFfmpegNative.cs" Link="AndroidFfmpegNative.cs" />
++  </ItemGroup>
++</Project>
+diff --git a/tools/android/Build-AndroidSaf.ps1 b/tools/android/Build-AndroidSaf.ps1
+new file mode 100644
+index 0000000000000000000000000000000000000000..208dd1f6b87fff89b6f2a3508395f4f454484dba
+--- /dev/null
++++ b/tools/android/Build-AndroidSaf.ps1
+@@ -0,0 +1,57 @@
++[CmdletBinding()]
++param(
++    [Parameter(Mandatory)][string]$Source,
++    [Parameter(Mandatory)][string]$Workspace,
++    [Parameter(Mandatory)][string]$GodotAar,
++    [Parameter(Mandatory)][string]$GradleWrapper,
++    [Parameter(Mandatory)][string]$Cache
++)
++
++$ErrorActionPreference = 'Stop'
++[IO.Directory]::CreateDirectory($Workspace) | Out-Null
++$files = Get-ChildItem -LiteralPath $Source -Recurse -File | Where-Object {
++    $_.Extension -in '.gradle', '.properties', '.pro', '.java', '.xml' -and
++    [IO.Path]::GetRelativePath($Source, $_.FullName) -notmatch '(^|[/\\])(build|\.gradle)([/\\]|$)'
++} | Sort-Object FullName
++$inputs = foreach ($file in $files) {
++    $relative = [IO.Path]::GetRelativePath($Source, $file.FullName).Replace('\', '/')
++    '{0} {1}' -f $relative, (Get-FileHash -LiteralPath $file.FullName).Hash
++}
++$godot = [IO.Compression.ZipFile]::OpenRead($GodotAar)
++try {
++    $classes = $godot.GetEntry('classes.jar').Open()
++    try { $inputs += 'Godot ' + (Get-FileHash -InputStream $classes).Hash }
++    finally { $classes.Dispose() }
++    $inputs += 'Gradle ' + (Get-FileHash -LiteralPath (Join-Path (Split-Path -Parent $GradleWrapper) 'gradle/wrapper/gradle-wrapper.properties')).Hash
++    $key = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($inputs -join "`n")))
++    $cached = Join-Path $Cache "$key/saf-debug.aar"
++    if ((Test-Path -LiteralPath $cached -PathType Leaf) -and (Get-Item -LiteralPath $cached).Length -gt 0) {
++        Write-Host "Using cached SAF AAR $cached"
++        return $cached
++    }
++    $jar = Join-Path $Workspace 'godot-template-classes.jar'
++    [IO.Compression.ZipFileExtensions]::ExtractToFile($godot.GetEntry('classes.jar'), $jar)
++}
++finally { $godot.Dispose() }
++
++foreach ($file in $files) {
++    $target = Join-Path $Workspace ([IO.Path]::GetRelativePath($Source, $file.FullName))
++    [IO.Directory]::CreateDirectory((Split-Path -Parent $target)) | Out-Null
++    Copy-Item -LiteralPath $file.FullName -Destination $target
++}
++$gradleArgs = @('-p', $Workspace, '--no-daemon', ':saf:assembleDebug', "-PgodotClasses=$jar")
++& $GradleWrapper @gradleArgs --offline | Out-Host
++if ($LASTEXITCODE -ne 0) {
++    Write-Host 'Retrying the SAF build with Gradle dependency downloads enabled.'
++    & $GradleWrapper @gradleArgs | Out-Host
++    if ($LASTEXITCODE -ne 0) { throw "SAF AAR build failed with exit code $LASTEXITCODE." }
++}
++$built = Join-Path $Workspace 'saf/build/outputs/aar/saf-debug.aar'
++[IO.Directory]::CreateDirectory((Split-Path -Parent $cached)) | Out-Null
++$pending = "$cached.$([Guid]::NewGuid().ToString('N')).tmp"
++try {
++    Copy-Item -LiteralPath $built -Destination $pending
++    [IO.File]::Move($pending, $cached, $true)
++}
++finally { [IO.File]::Delete($pending) }
++return $cached
+diff --git a/tools/android/Export-Android.ps1 b/tools/android/Export-Android.ps1
+new file mode 100644
+index 0000000000000000000000000000000000000000..218195f9c5a7092404d9766654ca63cd773a3053
+--- /dev/null
++++ b/tools/android/Export-Android.ps1
+@@ -0,0 +1,249 @@
++# Dot-source the Android toolchain's env.ps1 before running this script.
++[CmdletBinding()]
++param(
++    [ValidateSet('x86_64', 'arm64-v8a', 'universal')]
++    [string]$Arch = 'x86_64',
++    [Parameter(Mandatory)]
++    [string]$Output,
++    [string]$NativeLibsDir = 'D:/toolchains/ome-android/native-artifacts/ome_movie_ffmpeg'
++)
++
++$ErrorActionPreference = 'Stop'
++$repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
++$apk = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
++$nativeRoot = (Resolve-Path -LiteralPath $NativeLibsDir).Path
++if ([IO.Path]::GetExtension($apk) -ine '.apk' -or (Test-Path -LiteralPath $apk -PathType Container)) {
++    throw 'Output must be an APK file path.'
++}
++
++function Require-File([string]$Path, [string]$Description) {
++    if (!(Test-Path -LiteralPath $Path -PathType Leaf)) { throw "$Description is missing at $Path" }
++}
++
++function Copy-Source([string]$RelativePath) {
++    $source = Join-Path $repo $RelativePath
++    $target = Join-Path $stage $RelativePath
++    [IO.Directory]::CreateDirectory((Split-Path -Parent $target)) | Out-Null
++    Copy-Item -LiteralPath $source -Destination $target
++}
++
++$godot = $env:OME_GODOT_CONSOLE
++if (!$godot) {
++    $godot = (Get-Command 'Godot_v4.7-stable_mono_win64_console.exe' -CommandType Application -ErrorAction SilentlyContinue |
++        Select-Object -First 1).Source
++}
++if (!$godot) { throw 'Set OME_GODOT_CONSOLE to the Godot 4.7 .NET console executable.' }
++Require-File $godot 'Godot console'
++$godot = (Resolve-Path -LiteralPath $godot).Path
++$version = ((& $godot --version) -join '').Trim()
++if ($LASTEXITCODE -ne 0 -or $version -notmatch '^4\.7\.stable\.mono(?:\.|$)') {
++    throw "Godot 4.7 stable .NET is required. Found '$version'."
++}
++$templateVersion = '4.7.stable.mono'
++$godotDirectory = Split-Path -Parent $godot
++$editorData = Join-Path $env:APPDATA 'Godot'
++if ((Test-Path -LiteralPath (Join-Path $godotDirectory '_sc_')) -or
++    (Test-Path -LiteralPath (Join-Path $godotDirectory '._sc_'))) {
++    $editorData = Join-Path $godotDirectory 'editor_data'
++}
++$template = Join-Path $editorData "export_templates/$templateVersion/android_source.zip"
++Require-File $template 'Godot .NET Android source template'
++
++$sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { $env:ANDROID_SDK_ROOT }
++if (!$sdk -or !$env:JAVA_HOME) { throw 'Set JAVA_HOME and ANDROID_HOME (or ANDROID_SDK_ROOT).' }
++Require-File (Join-Path $env:JAVA_HOME 'bin/javac.exe') 'JDK'
++$signer = Join-Path $sdk 'build-tools/36.1.0/apksigner.bat'
++Require-File $signer 'Android SDK apksigner'
++$zipalign = Join-Path $sdk 'build-tools/36.1.0/zipalign.exe'
++$aapt = Join-Path $sdk 'build-tools/36.1.0/aapt2.exe'
++$dexdump = Join-Path $sdk 'build-tools/36.1.0/dexdump.exe'
++$llvm = Join-Path $sdk 'ndk/29.0.14206865/toolchains/llvm/prebuilt/windows-x86_64/bin'
++$readelf = Join-Path $llvm 'llvm-readelf.exe'
++Require-File $readelf 'Android NDK r29 llvm-readelf'
++
++$editorSettings = Join-Path $editorData 'editor_settings-4.7.tres'
++Require-File $editorSettings 'Godot editor settings'
++$editorConfig = Get-Content -LiteralPath $editorSettings -Raw
++foreach ($item in @(@('java_sdk_path', $env:JAVA_HOME), @('android_sdk_path', $sdk))) {
++    $key = $item[0]
++    $expected = (Resolve-Path -LiteralPath $item[1]).Path.TrimEnd('\', '/')
++    $setting = [regex]::Match($editorConfig, "(?m)^export/android/$key\s*=\s*(""(?:[^""\\]|\\.)*"")")
++    if (!$setting.Success -or
++        [IO.Path]::GetFullPath(($setting.Groups[1].Value | ConvertFrom-Json)).TrimEnd('\', '/') -ine $expected) {
++        throw "Set the Godot editor setting export/android/$key to $expected."
++    }
++}
++
++$abis = switch ($Arch) {
++    'universal' { 'x86_64'; 'arm64-v8a' }
++    default { $Arch }
++}
++$nativeFiles = @{}
++foreach ($abi in $abis) {
++    $rid = if ($abi -eq 'x86_64') { 'android-x64' } else { 'android-arm64' }
++    $library = Join-Path $nativeRoot "$rid/libome_movie_ffmpeg.so"
++    if (!(Test-Path -LiteralPath $library -PathType Leaf)) {
++        $library = Join-Path $nativeRoot "$abi/libome_movie_ffmpeg.so"
++    }
++    Require-File $library "$abi FFmpeg library"
++    if ((Get-Item -LiteralPath $library).Length -eq 0) { throw "Empty native library at $library" }
++    $nativeFiles[$abi] = $library
++}
++
++$stageParent = [IO.Path]::GetFullPath((Join-Path ([IO.Path]::GetTempPath()) 'ome-android-staging'))
++if ($stageParent.StartsWith($repo.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar,
++                            [StringComparison]::OrdinalIgnoreCase)) {
++    throw 'TEMP must point outside the repository for the isolated Android export.'
++}
++$stage = Join-Path $stageParent ("$Arch-" + [Guid]::NewGuid().ToString('N').Substring(0, 10))
++$project = Join-Path $stage 'android/godot'
++$temporaryApk = Join-Path $stage 'OME-debug.apk'
++$priorGradle = $env:GRADLE_OPTS
++$priorNodeReuse = $env:MSBUILDDISABLENODEREUSE
++$priorSharedCompiler = $env:UseSharedCompilation
++$previousVersion = $env:OmeVersion
++$previousCommit = $env:OmeCommit
++[IO.Directory]::CreateDirectory($stage) | Out-Null
++$success = $false
++
++Push-Location -LiteralPath $stage
++try {
++    Write-Host "Android staging directory $stage"
++    # Copy tracked engine and tool inputs. Their relative paths drive MSBuild resources and opcode generation.
++    $tracked = & git -C $repo -c core.quotePath=false ls-files -- engine mods vm-map ':(glob)tools/*.py'
++    if ($LASTEXITCODE -ne 0) { throw 'Could not enumerate the shared source inputs.' }
++    foreach ($file in $tracked) { Copy-Source $file }
++    foreach ($file in @(
++        'global.json', 'Directory.Build.targets',
++        'godot/GpuRetainedRenderer.cs', 'godot/GodotTextServerGlyphMaskRasterizer.cs',
++        'godot/PortableTextRenderingPolicy.cs', 'godot/OmeRuntimeMetadata.cs', 'godot/PortJson.cs',
++        'godot/ShellAssets.cs', 'godot/Win32VirtualKeyTranslator.cs', 'godot/assets/NotoSansJP-Regular.otf'
++    )) { Copy-Source $file }
++
++    # Walk just the Android source directories. Generated .godot, Gradle, bin and obj directories stay out.
++    foreach ($directory in @('android/godot', 'android/hosting', 'android/godot/assets', 'android/godot/config')) {
++        $sourceDir = Join-Path $repo $directory
++        foreach ($file in Get-ChildItem -LiteralPath $sourceDir -File) {
++            if ($file.Extension -in '.cs', '.csproj', '.sln', '.tscn', '.godot', '.svg', '.json', '.uid') {
++                Copy-Source "$directory/$($file.Name)"
++            }
++        }
++    }
++
++    $env:OmeVersion = (& git -C $repo describe --tags --match 'v[0-9]*' --dirty=+ --always).Trim()
++    $env:OmeCommit = (& git -C $repo rev-parse --short=12 HEAD).Trim()
++    [IO.Directory]::CreateDirectory((Join-Path $stage 'docs')) | Out-Null
++    if (Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue) {
++        & py.exe -3.11 -X utf8 tools/opcodes_build.py --build
++    }
++    else {
++        & python.exe -X utf8 tools/opcodes_build.py --build
++    }
++    if ($LASTEXITCODE -ne 0) { throw 'Opcode generation failed.' }
++    Require-File (Join-Path $stage 'build/opcodes.json') 'Generated opcode metadata'
++
++    Add-Type -AssemblyName System.IO.Compression.FileSystem
++    $gradleProject = Join-Path $project 'android/build'
++    [IO.Directory]::CreateDirectory($gradleProject) | Out-Null
++    [IO.Compression.ZipFile]::ExtractToDirectory($template, $gradleProject)
++    [IO.File]::WriteAllText((Join-Path $project 'android/.gdignore'), '')
++    [IO.File]::WriteAllText((Join-Path $project 'android/.build_version'), $templateVersion)
++    foreach ($abi in $abis) {
++        $jni = Join-Path $gradleProject "libs/debug/$abi"
++        [IO.Directory]::CreateDirectory($jni) | Out-Null
++        Copy-Item -LiteralPath $nativeFiles[$abi] -Destination (Join-Path $jni 'libome_movie_ffmpeg.so')
++    }
++    $aar = & (Join-Path $PSScriptRoot 'Build-AndroidSaf.ps1') `
++        -Source (Join-Path $repo 'android/plugins/ome-saf') -Workspace (Join-Path $stage 'ome-saf') `
++        -GodotAar (Join-Path $gradleProject 'libs/debug/godot-lib.template_debug.aar') `
++        -GradleWrapper (Join-Path $gradleProject 'gradlew.bat') `
++        -Cache (Join-Path $stageParent 'saf-cache')
++    $addon = 'android/godot/addons/ome_saf'
++    Copy-Source "$addon/plugin.cfg"
++    Copy-Source "$addon/export_plugin.gd"
++    Copy-Item -LiteralPath $aar -Destination (Join-Path $stage "$addon/saf-debug.aar")
++
++    $preset = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'export_presets.cfg.in') -Raw
++    $preset = $preset.Replace('@ARCH@', $Arch).
++        Replace('@X64@', ([string]('x86_64' -in $abis)).ToLowerInvariant()).
++        Replace('@ARM64@', ([string]('arm64-v8a' -in $abis)).ToLowerInvariant())
++    [IO.File]::WriteAllText((Join-Path $project 'export_presets.cfg'), $preset)
++
++    # The 4.7 console wrapper waits for its children. Disable Gradle daemons, MSBuild worker reuse and Roslyn's server.
++    $env:GRADLE_OPTS = "$priorGradle -Dorg.gradle.daemon=false".Trim()
++    $env:MSBUILDDISABLENODEREUSE = '1'
++    $env:UseSharedCompilation = 'false'
++    & $godot --headless --path $project --editor --import
++    if ($LASTEXITCODE -ne 0) { throw "Godot import failed with exit code $LASTEXITCODE." }
++    & $godot --headless --path $project --export-debug "Android $Arch" $temporaryApk
++    if ($LASTEXITCODE -ne 0) { throw "Godot export failed with exit code $LASTEXITCODE." }
++    Require-File $temporaryApk 'Exported APK'
++
++    $signature = & $signer verify --verbose $temporaryApk
++    if ($LASTEXITCODE -ne 0 -or !($signature -match '^Verified using v2 scheme .*: true$')) {
++        throw "APK Signature Scheme v2 verification failed. $signature"
++    }
++    $signature | Out-Host
++    & $zipalign -c -P 16 4 $temporaryApk
++    if ($LASTEXITCODE -ne 0) { throw 'APK ZIP alignment verification failed.' }
++    $manifest = & $aapt dump xmltree --file AndroidManifest.xml $temporaryApk
++    if ($LASTEXITCODE -ne 0 -or !($manifest -match 'org\.godotengine\.plugin\.v2\.OmeSaf') -or
++        !($manifest -match 'org\.openmaid\.saf\.OmeSafPlugin')) {
++        throw 'The APK is missing the Godot v2 SAF plugin registration.'
++    }
++    $apkContents = [IO.Compression.ZipFile]::OpenRead($temporaryApk)
++    try {
++        foreach ($abi in $abis) {
++            $entry = $apkContents.GetEntry("lib/$abi/libome_movie_ffmpeg.so")
++            if ($null -eq $entry -or $entry.Length -eq 0) { throw "The APK is missing the $abi FFmpeg library." }
++            $elf = Join-Path $stage "$abi-libome_movie_ffmpeg.so"
++            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $elf)
++            $headers = & $readelf -h -l --dyn-syms --wide $elf
++            $machine = if ($abi -eq 'x86_64') { 'X86-64' } else { 'AArch64' }
++            $loads = @($headers -match '^\s*LOAD\s')
++            $exports = @($headers | Select-String 'FUNC\s+GLOBAL\s+DEFAULT\s+\d+\s+(ome_(?:movie|sound)_\w+)$' |
++                ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object)
++            $header = Get-Content -LiteralPath (Join-Path $repo 'native/ome_movie_ffmpeg/ome_movie.h') -Raw
++            $expected = @([regex]::Matches($header, '\bOME_MOVIE_CALL\s+((?:ome_movie|ome_sound)_\w+)\s*\(') |
++                ForEach-Object { $_.Groups[1].Value } | Sort-Object)
++            if ($LASTEXITCODE -ne 0 -or !($headers -match "Machine:.*$machine$") -or
++                !$loads.Count -or ($loads -notmatch '\s0x4000\s*$') -or
++                ($exports -join ' ') -cne ($expected -join ' ')) {
++                throw "Invalid machine, 16 KiB ELF alignment or FFmpeg exports in $abi."
++            }
++            Write-Host "$abi FFmpeg verified with 16 KiB ELF alignment and $($exports.Count) exports."
++        }
++        $safClass = $false
++        foreach ($entry in $apkContents.Entries | Where-Object FullName -Match '^classes\d*\.dex$') {
++            $dex = Join-Path $stage $entry.Name
++            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dex)
++            $match = & $dexdump -f $dex | Select-String "Class descriptor\s*:\s*'Lorg/openmaid/saf/OmeSafPlugin;'"
++            if ($LASTEXITCODE -ne 0) { throw "Cannot inspect $($entry.Name)." }
++            if ($match) { $safClass = $true; break }
++        }
++        if (!$safClass) { throw 'The APK DEX files are missing OmeSafPlugin.' }
++        $policy = $apkContents.GetEntry('assets/config/japanese-text-rendering.json')
++        if ($null -eq $policy -or $policy.Length -eq 0) { throw 'The APK is missing its Japanese text policy.' }
++    }
++    finally { $apkContents.Dispose() }
++
++    [IO.Directory]::CreateDirectory((Split-Path -Parent $apk)) | Out-Null
++    Move-Item -LiteralPath $temporaryApk -Destination $apk -Force
++    Write-Host "Verified v2 signature, 16 KiB ZIP alignment, SAF plugin, Japanese text policy and FFmpeg ($($abis -join ', ')) in $apk"
++    $success = $true
++}
++finally {
++    Pop-Location
++    $env:GRADLE_OPTS = $priorGradle
++    $env:MSBUILDDISABLENODEREUSE = $priorNodeReuse
++    $env:UseSharedCompilation = $priorSharedCompiler
++    $env:OmeVersion = $previousVersion
++    $env:OmeCommit = $previousCommit
++    if ($success) {
++        $resolved = (Resolve-Path -LiteralPath $stage).Path
++        if ((Split-Path -Parent $resolved) -eq $stageParent -and $resolved -eq $stage) {
++            Remove-Item -LiteralPath $resolved -Recurse -Force
++        }
++    }
++    else { Write-Warning "Export failed. Staged files are available at $stage" }
++}
+diff --git a/tools/android/export_presets.cfg.in b/tools/android/export_presets.cfg.in
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a7be9d447b4d830fa4161d9909e90c6263b9c9e
+--- /dev/null
++++ b/tools/android/export_presets.cfg.in
+@@ -0,0 +1,26 @@
++[preset.0]
++
++name="Android @ARCH@"
++platform="Android"
++runnable=true
++dedicated_server=false
++export_filter="all_resources"
++include_filter="config/japanese-text-rendering.json"
++exclude_filter=""
++script_export_mode=2
++
++[preset.0.options]
++
++gradle_build/use_gradle_build=true
++gradle_build/export_format=0
++gradle_build/min_sdk="24"
++gradle_build/target_sdk="36"
++architectures/armeabi-v7a=false
++architectures/arm64-v8a=@ARM64@
++architectures/x86=false
++architectures/x86_64=@X64@
++package/unique_name="org.openmaid.engine"
++package/signed=true
++launcher_icons/main_192x192="res://assets/ome-icon.svg"
++dotnet/include_scripts_content=false
++dotnet/include_debug_symbols=true

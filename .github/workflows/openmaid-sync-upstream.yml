@@ -1,0 +1,86 @@
+name: Sync OpenMaidEngine Upstream
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_commit:
+        description: "可选：同步到指定的 OpenMaidEngine 提交（留空表示 develop 最新）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync-upstream:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: 检出宿主仓库
+        uses: actions/checkout@v4
+
+      - name: 安装 JDK 17、Python 3.12 与 .NET 10 SDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.404"
+
+      - name: 执行上游同步并刷新游戏识别目录
+        id: sync
+        run: |
+          ARGS=(--source "${{ runner.temp }}/openmaid-src" --github-output "$GITHUB_OUTPUT")
+          if [ -n "${{ inputs.target_commit }}" ]; then
+            ARGS+=(--target-commit "${{ inputs.target_commit }}")
+          fi
+          python3 tools/openmaid/sync-upstream.py "${ARGS[@]}"
+
+      - name: 若发生变更则重跑全套校验与 Android 专项单测
+        if: steps.sync.outputs.changed == 'true'
+        run: |
+          python3 tools/openmaid/check-host-manifest.py
+          python3 tools/openmaid/test-host-manifest.py
+          python3 tools/openmaid/test-upstream-integrity.py
+          python3 tools/openmaid/test-patch-series.py
+          python3 tools/openmaid/test-export-catalog.py
+          python3 tools/openmaid/test-sync-upstream.py
+          python3 tools/openmaid/verify-upstream.py --source "${{ runner.temp }}/openmaid-src" --patched
+          python3 tools/openmaid/export-catalog.py --source "${{ runner.temp }}/openmaid-src" --check
+          (cd "${{ runner.temp }}/openmaid-src" && python3 -X utf8 tools/opcodes_build.py --build)
+          dotnet test "${{ runner.temp }}/openmaid-src/android/tests/Ome.Android.Tests.csproj" -c Release
+          dotnet build "${{ runner.temp }}/openmaid-src/android/godot/OME.csproj" -c Release
+
+      - name: 提交并创建或更新上游同步 PR
+        if: steps.sync.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          BRANCH="sync/openmaid-${{ steps.sync.outputs.new_commit }}"
+          BRANCH="${BRANCH:0:32}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add engine/openmaid/source-lock.json engine/openmaid/profiles.json
+          git commit -m "chore: 同步 OpenMaidEngine 上游至 ${{ steps.sync.outputs.new_tag || steps.sync.outputs.new_commit }}"
+          git push -f origin "$BRANCH"
+          BODY="自动同步 \`OpenMaid/OpenMaidEngine\` 上游提交：
+          - 旧版本：\`${{ steps.sync.outputs.old_commit }}\` (${{ steps.sync.outputs.old_tag }})
+          - 新版本：\`${{ steps.sync.outputs.new_commit }}\` (${{ steps.sync.outputs.new_tag }})
+          - 补丁重放：${{ steps.sync.outputs.patch_count }} 个补丁无冲突通过
+          - 识别目录：${{ steps.sync.outputs.profile_count }} 个游戏 Profile"
+          if ! gh pr list --head "$BRANCH" --state open --json number -q '.[0].number' | grep -q .; then
+            gh pr create \
+              --base main \
+              --head "$BRANCH" \
+              --title "chore: 同步 OpenMaidEngine 上游（${{ steps.sync.outputs.new_tag || steps.sync.outputs.new_commit }}）" \
+              --body "$BODY"
+          else
+            gh pr edit "$BRANCH" --body "$BODY"
+          fi

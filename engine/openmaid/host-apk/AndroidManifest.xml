@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    package="com.tyranor.next.age"
+    android:installLocation="auto">
+
+  <supports-screens
+      android:smallScreens="true"
+      android:normalScreens="true"
+      android:largeScreens="true"
+      android:xlargeScreens="true" />
+
+  <!-- 读取外置存储目录（Android 10 及以下 + Android 11+ 全盘访问权限） -->
+  <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+  <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage" />
+
+  <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+  <uses-feature android:name="android.hardware.vulkan.version" android:required="false" />
+  <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+
+  <application
+      android:name="com.tyranor.next.age.TyranorAgeApplication"
+      android:allowBackup="false"
+      android:appCategory="game"
+      android:isGame="true"
+      android:hardwareAccelerated="true"
+      android:hasFragileUserData="true"
+      android:icon="@mipmap/ic_launcher"
+      android:label="@string/tyn_app_name"
+      android:requestLegacyExternalStorage="true"
+      tools:ignore="GoogleAppIndexingWarning">
+
+    <profileable
+        android:shell="true"
+        android:enabled="true"
+        tools:targetApi="29" />
+
+    <!-- 仅向 Tyranor-Next 暴露的显式启动入口；严禁声明 LAUNCHER / MAIN -->
+    <activity
+        android:name="com.tyranor.next.age.AgeLaunchActivity"
+        android:excludeFromRecents="true"
+        android:exported="true"
+        android:launchMode="singleTask"
+        android:noHistory="true"
+        android:theme="@android:style/Theme.Translucent.NoTitleBar">
+      <intent-filter>
+        <action android:name="com.tyranor.next.action.LAUNCH_AGE" />
+        <category android:name="android.intent.category.DEFAULT" />
+      </intent-filter>
+    </activity>
+
+    <!-- 隔离在 :game 进程中的实际 Godot 游戏运行界面，不对外导出 -->
+    <activity
+        android:name="com.tyranor.next.age.TyranorAgeActivity"
+        android:configChanges="layoutDirection|locale|orientation|keyboardHidden|screenSize|smallestScreenSize|density|keyboard|navigation|screenLayout|uiMode"
+        android:exported="false"
+        android:launchMode="singleInstancePerTask"
+        android:process=":game"
+        android:resizeableActivity="false"
+        android:screenOrientation="sensorLandscape"
+        android:supportsPictureInPicture="true"
+        android:theme="@style/GodotAppSplashTheme"
+        android:windowSoftInputMode="adjustResize"
+        tools:ignore="UnusedAttribute" />
+
+  </application>
+</manifest>

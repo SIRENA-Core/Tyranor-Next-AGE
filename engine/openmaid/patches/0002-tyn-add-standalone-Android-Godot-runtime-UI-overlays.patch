@@ -1,0 +1,3752 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tyranor Next <tyranor@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 00:37:14 -0800
+Subject: [PATCH] tyn: add standalone Android Godot runtime, UI overlays, and
+ Tyranor host config
+
+
+diff --git a/android/godot/AndroidAudioDevice.cs b/android/godot/AndroidAudioDevice.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..edf30170dc80835961ad9bf6ad709c534e4c48af
+--- /dev/null
++++ b/android/godot/AndroidAudioDevice.cs
+@@ -0,0 +1,315 @@
++using System;
++using System.Collections.Concurrent;
++using System.IO;
++using Godot;
++using Ome.Engine.Devices;
++using Ome.Engine.Model;
++using Ome.Engine.Persistence;
++
++/// <summary>
++/// The Godot audio device (engine layering spec §6.1, milestone 6): one stream player per channel of the audio native
++/// (sound effects 0..9, BGM 11, voices from 12; AGE 4.72's 0..31, 33 and from 34), as many as the largest build's
++/// sound manager has, and Godot's buses. It only plays what it is told: the BGM envelope, the voice
++/// duck, delayed starts and whether a channel plays are the native's (<c>Ome.Engine.Natives.Audio</c>).
++/// <para>The contract of spec §6.2. Each command is deferred to the main thread, in the order sent, as the host's
++/// audio calls were before. Once a frame, before the engine thread is woken, a channel whose play ran out is reported
++/// ended.</para>
++/// </summary>
++public partial class AndroidMain : IAudioDevice
++{
++    private const int AudioChannelCount = Ome.Engine.Natives.Audio.MaxChannelCount;
++    private readonly AudioStreamPlayer[] _audioChannels = new AudioStreamPlayer[AudioChannelCount];
++    private readonly bool[] _audioEnginePaused = new bool[AudioChannelCount];
++    private readonly int[] _audioChannelPlayIds = new int[AudioChannelCount];   // main thread: the play each runs, 0 none
++    private readonly string[] _audioChannelBuses = new string[AudioChannelCount];   // main thread: the bus of its load
++    private readonly ConcurrentQueue<AudioChannelEnded> _audioEnded = new();
++    private AudioMixerSettings _audioMixerSettings = null!;
++    /// <summary>SYS4REG.INI, the save and settings native's (null without one: a self-test, read-only persistence).
++    /// </summary>
++    private Sys4RegIniStore? SettingsStore => _saves?.Settings;
++
++    private void CreateAudioChannels()
++    {
++        EnsureAudioBuses();
++        for (int channel = 0; channel < AudioChannelCount; channel++)
++        {
++            _audioChannels[channel] = new AudioStreamPlayer();
++            AddChild(_audioChannels[channel]);
++        }
++    }
++
++    void IAudioDevice.Load(int channel, AudioBus bus, AudioClip clip)
++        => PostAudio(() => LoadAudioChannel(channel, bus, clip));
++
++    void IAudioDevice.SetEffect(int channel, Ome.Engine.Devices.AudioEffect effect)
++        => PostAudio(() => SetAudioChannelEffect(channel, effect));
++
++    void IAudioDevice.Play(int channel, bool loop, float volumeDb, int playId)
++        => PostAudio(() => PlayAudioChannel(channel, loop, volumeDb, playId));
++
++    void IAudioDevice.Play(int channel, bool loop, float volumeDb, int playId, AudioPlayRange range)
++        => PostAudio(() => PlayAudioChannel(channel, loop, volumeDb, playId, range));
++
++    void IAudioDevice.Stop(int channel) => PostAudio(() => StopAudioChannel(channel, unload: false));
++
++    void IAudioDevice.Unload(int channel) => PostAudio(() => StopAudioChannel(channel, unload: true));
++
++    void IAudioDevice.SetPaused(int channel, bool paused)
++        => PostAudio(() => SetAudioChannelPaused(channel, paused));
++
++    void IAudioDevice.SetVolume(int channel, float volumeDb)
++        => PostAudio(() => SetAudioChannelVolume(channel, volumeDb));
++
++    void IAudioDevice.SetBusVolume(AudioBus bus, float volumeDb)
++        => PostAudio(() => SetAudioBusVolume(bus, volumeDb));
++
++    void IAudioDevice.SetBusMuted(AudioBus bus, bool muted)
++        => PostAudio(() => SetAudioBusMuted(bus, muted));
++
++    bool IAudioDevice.TryTakeEnded(out AudioChannelEnded ended) => _audioEnded.TryDequeue(out ended);
++
++    private AudioStreamPlayer? AudioChannel(int channel)
++        => (uint)channel < AudioChannelCount ? _audioChannels[channel] : null;
++
++    // Decode the VFS-owned bytes. A wave goes through RiffWaveSanitizer, a Godot-only compatibility boundary: the VFS
++    // and the engine keep the original bytes, and Godot sees an AGE-compatible first-RIFF copy without CP932 INFO
++    // metadata.
++    private void LoadAudioChannel(int channel, AudioBus bus, AudioClip clip)
++    {
++        if (AudioChannel(channel) is not { } player) return;
++        _audioChannelPlayIds[channel] = 0;
++        player.Stop();
++        player.Stream = null;
++        player.Bus = _audioChannelBuses[channel] = AudioBusName(bus);
++        AudioStream? stream = clip.Encoding switch
++        {
++            AudioEncoding.OggVorbis => AudioStreamOggVorbis.LoadFromBuffer(clip.Bytes),
++            AudioEncoding.Wma => DecodedWma(clip),
++            _ => AudioStreamWav.LoadFromBuffer(RiffWaveSanitizer.PrepareForGodot(clip.Bytes)),
++        };
++        if (stream == null) GD.Print($"{clip.Encoding} load failed {clip.Name}");
++        player.Stream = stream;
++    }
++
++    // Godot reads no WMA: the project's FFmpeg library decodes the file whole to 16-bit PCM (AGE 4.72's xWMA voices and
++    // BGM tracks, which native submits whole too).
++    private AudioStreamWav? DecodedWma(AudioClip clip)
++    {
++        if (AndroidFfmpegNative.TryDecodeSound(clip.Bytes, _ffmpeg, out string? error) is not { } pcm)
++        {
++            GD.Print($"WMA decode failed {clip.Name}: {error}");
++            return null;
++        }
++        return new AudioStreamWav
++        {
++            Format = AudioStreamWav.FormatEnum.Format16Bits,
++            MixRate = pcm.SampleRate,
++            Stereo = pcm.Channels == 2,
++            Data = pcm.Bytes,
++        };
++    }
++
++    private void PlayAudioChannel(int channel, bool loop, float volumeDb, int playId, AudioPlayRange? range = null)
++    {
++        if (AudioChannel(channel) is not { } player) return;
++        if (player.Stream == null)
++        {
++            _audioChannelPlayIds[channel] = 0;
++            _audioEnded.Enqueue(new AudioChannelEnded(channel, playId));
++            return;
++        }
++        float fromSeconds = 0;
++        switch (player.Stream)
++        {
++            case AudioStreamOggVorbis ogg: ogg.Loop = loop; break;
++            case AudioStreamWav wav:
++                wav.LoopMode = loop ? AudioStreamWav.LoopModeEnum.Forward : AudioStreamWav.LoopModeEnum.Disabled;
++                if (range is { } over) fromSeconds = ApplyPlayRange(wav, over);
++                break;
++        }
++        player.VolumeDb = volumeDb;
++        player.StreamPaused = false;
++        player.Play(fromSeconds);
++        _audioEnginePaused[channel] = false;
++        player.StreamPaused = _paused;
++        _audioChannelPlayIds[channel] = playId;
++    }
++
++    // AGE 4.72's play range (xa2info_stream_begin_with_loop_points@0x53dbb0): the first pass starts at its start, and a
++    // loop runs from the loop's start to its end, a length of 0 at the data's end. Native counts in bytes,
++    // ms × nAvgBytesPerSec / 1000, and zeroes a position past the data; the port counts in frames. The first pass ends
++    // where the loop does, as every 封緘のグラセスタ track's does.
++    private static float ApplyPlayRange(AudioStreamWav wav, AudioPlayRange range)
++    {
++        double rate = wav.MixRate;
++        long frames = (long)Math.Round(wav.GetLength() * rate);
++        long Frames(int ms)
++        {
++            long at = (long)Math.Max(ms, 0) * (long)rate / 1000;
++            return at <= frames ? at : 0;
++        }
++        long loopBegin = Frames(range.LoopStartMs);
++        long loopLength = Frames(range.LoopLengthMs);
++        long loopEnd = loopLength == 0 ? frames : Math.Min(frames, loopBegin + loopLength);
++        if (loopEnd <= loopBegin) (loopBegin, loopEnd) = (0, frames);
++        wav.LoopBegin = (int)loopBegin;
++        wav.LoopEnd = (int)loopEnd;
++        return (float)(Frames(range.StartMs) / rate);
++    }
++
++    // A held player keeps its position; a player that does not play has nothing to hold.
++    private void SetAudioChannelPaused(int channel, bool paused)
++    {
++        if (AudioChannel(channel) is not { } player || _audioChannelPlayIds[channel] == 0) return;
++        _audioEnginePaused[channel] = paused;
++        player.StreamPaused = paused || _paused;
++    }
++
++    private void StopAudioChannel(int channel, bool unload)
++    {
++        if (AudioChannel(channel) is not { } player) return;
++        _audioChannelPlayIds[channel] = 0;
++        player.Stop();
++        player.StreamPaused = false;
++        if (!unload) return;
++        player.Stream = null;
++        if (_audioChannelBuses[channel] is { } bus) player.Bus = bus;
++    }
++
++    // AGE 4.85Q's XAudio2 effects on a source voice (ops 0x358, 0x35a and 0x363): the channel plays through a bus of its
++    // own, Fx<channel>, which holds the effect and sends to the bus of its load, until the channel's next load or
++    // unload. Godot's delay and reverb stand for FXEcho and XAudio2's reverb: the echo's tap and feedback run at its
++    // delay, the tap at the wet share and the feedback at its share; the reverb's room is its size over 100 metres, its
++    // spread the diffusion over 15, and its pre-delay XAudio2's default reflections and reverb delays (5 + 5 ms).
++    private void SetAudioChannelEffect(int channel, Ome.Engine.Devices.AudioEffect effect)
++    {
++        if (AudioChannel(channel) is not { } player || _audioChannelBuses[channel] is not { } send) return;
++        string name = $"Fx{channel}";
++        int index = AudioServer.GetBusIndex(name);
++        if (index < 0)
++        {
++            AudioServer.AddBus();
++            index = AudioServer.BusCount - 1;
++            AudioServer.SetBusName(index, name);
++        }
++        AudioServer.SetBusSend(index, send);
++        while (AudioServer.GetBusEffectCount(index) > 0) AudioServer.RemoveBusEffect(index, 0);
++        Godot.AudioEffect? godotEffect = effect switch
++        {
++            AudioEcho echo => new AudioEffectDelay
++            {
++                Dry = 1 - echo.WetDryMix,
++                Tap1Active = true, Tap1DelayMs = echo.DelayMs, Tap1LevelDb = Mathf.LinearToDb(echo.WetDryMix),
++                Tap2Active = false,
++                FeedbackActive = echo.Feedback > 0, FeedbackDelayMs = echo.DelayMs,
++                FeedbackLevelDb = Mathf.LinearToDb(Math.Max(echo.Feedback, 1e-4f)),
++            },
++            AudioReverb reverb => new AudioEffectReverb
++            {
++                RoomSize = reverb.RoomSizeMeters / 100f, Spread = reverb.Diffusion / 15f,
++                Wet = reverb.WetDryMix / 100f, Dry = 1 - reverb.WetDryMix / 100f, PredelayMsec = 10,
++            },
++            _ => null,
++        };
++        if (godotEffect == null) return;
++        AudioServer.AddBusEffect(index, godotEffect);
++        player.Bus = name;
++    }
++
++    private void SetAudioChannelVolume(int channel, float volumeDb)
++    {
++        if (AudioChannel(channel) is { } player) player.VolumeDb = volumeDb;
++    }
++
++    // Main thread, once a frame before the frame turn: a play that ran out is reported, so the woken engine thread sees it.
++    private void ReportEndedAudioChannels()
++    {
++        for (int channel = 0; channel < AudioChannelCount; channel++)
++        {
++            int playId = _audioChannelPlayIds[channel];
++            if (playId == 0 || _audioChannels[channel].Playing || _audioChannels[channel].StreamPaused) continue;
++            _audioChannelPlayIds[channel] = 0;
++            _audioEnded.Enqueue(new AudioChannelEnded(channel, playId));
++        }
++    }
++
++    private static void SetAudioBusVolume(AudioBus bus, float volumeDb)
++    {
++        int index = AudioServer.GetBusIndex(AudioBusName(bus));
++        if (index >= 0) AudioServer.SetBusVolumeDb(index, volumeDb);
++    }
++
++    private static void SetAudioBusMuted(AudioBus bus, bool muted)
++    {
++        int index = AudioServer.GetBusIndex(AudioBusName(bus));
++        if (index >= 0) AudioServer.SetBusMute(index, muted);
++    }
++
++    internal static string AudioBusName(AudioBus bus) => bus switch
++    {
++        AudioBus.Master => "Master",
++        AudioBus.Music => "Music",
++        AudioBus.SoundEffect => "SFX",
++        AudioBus.Voice => "Voice",
++        AudioBus.Movie => "Movie",
++        _ => "Master",
++    };
++
++    private static void EnsureAudioBuses()
++    {
++        foreach (string name in new[] { "Music", "SFX", "Voice", "Movie" })
++        {
++            if (AudioServer.GetBusIndex(name) >= 0) continue;
++            AudioServer.AddBus();
++            AudioServer.SetBusName(AudioServer.BusCount - 1, name);
++        }
++    }
++
++    private void PersistAudioMixerSettings(AudioMixerSettingsSnapshot snapshot)
++    {
++        try
++        {
++            SettingsStore?.Save(snapshot);
++        }
++        catch (Exception error) when (
++            error is IOException or UnauthorizedAccessException or InvalidDataException)
++        {
++            System.Console.Error.WriteLine(
++                $"[settings] audio mixer save failed; runtime setting remains active: {error.Message}");
++        }
++    }
++
++    private readonly ConcurrentQueue<Action> _audioCommands = new();
++
++    private void PostAudio(Action command) => _audioCommands.Enqueue(command);
++
++    private void ServiceAudio()
++    {
++        while (_audioCommands.TryDequeue(out Action? command)) command();
++        ReportEndedAudioChannels();
++    }
++
++    private void PauseAudioPlayers(bool paused)
++    {
++        for (int i = 0; i < AudioChannelCount; i++)
++            if (_audioChannelPlayIds[i] != 0 && _audioChannels[i] is { } player)
++                player.StreamPaused = paused || _audioEnginePaused[i];
++    }
++
++    private void CloseAudioPlayers()
++    {
++        _audioCommands.Clear();
++        _audioEnded.Clear();
++        for (int i = 0; i < AudioChannelCount; i++)
++        {
++            if (_audioChannels[i] is not { } player) continue;
++            StopAudioChannel(i, unload: true);
++            RemoveChild(player);
++            player.QueueFree();
++            _audioChannels[i] = null!;
++        }
++        for (int i = AudioServer.BusCount - 1; i >= 1; i--)
++            if (AudioServer.GetBusName(i).ToString().StartsWith("Fx", StringComparison.Ordinal))
++                AudioServer.RemoveBus(i);
++    }
++}
+diff --git a/android/godot/AndroidDialogs.cs b/android/godot/AndroidDialogs.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a9d66b0c777d0f97dd44cc8a8bd87651385f7052
+--- /dev/null
++++ b/android/godot/AndroidDialogs.cs
+@@ -0,0 +1,137 @@
++using Godot;
++using Ome.Engine.Model;
++using Ome.Engine.Modding;
++using Ome.Engine.Natives;
++using System.Collections.Concurrent;
++using NativeTextEntry = Ome.Engine.Natives.TextEntry;
++
++public partial class AndroidMain : IShellDialogs
++{
++    private readonly ConcurrentQueue<(ShellDialog Request, Action Show)> _dialogRequests = new();
++    private Control? _dialog;
++    private Action? _cancelDialog;
++    private ShellDialog? _nativeDialog;
++    private bool _exitHold;
++
++    private void OpenExitConfirmation()
++    {
++        if (_dialog != null || _exiting) return;
++        ClearInputSilently();
++        _waits?.SetFrontendModalHold(true);
++        _exitHold = true;
++        var choices = new List<(string Label, Action Answer)> { ("Quit", () => Finish(0)) };
++        if (_vm != null) choices.Add(("Return to title", () => _vm?.RequestRootReload()));
++        choices.Add(("Cancel", () => { }));
++        ShowDialog("Game menu", "Exit OpenMaidEngine?", choices, cancel: () => { });
++    }
++
++    void IShellDialogs.ShowDiagnostic(DiagnosticBox box)
++        => _dialogRequests.Enqueue((box, () => ShowDialog(box.Message.Caption, box.Message.Text,
++                                                           [("OK", box.Close)], box.Close)));
++
++    void IShellDialogs.ShowScriptError(ScriptErrorBox box)
++        => _dialogRequests.Enqueue((box, () =>
++        {
++            void Abort() => box.Answer(ScriptErrorChoice.Abort);
++            ShowDialog(box.Message.Caption, box.Message.Text,
++                       [("Abort", Abort), ("Retry", () => box.Answer(ScriptErrorChoice.Retry)),
++                        ("Ignore", () => box.Answer(ScriptErrorChoice.Ignore))], Abort);
++        }));
++
++    void IShellDialogs.ShowSaveNeeds(SaveNeedsBox box)
++        => _dialogRequests.Enqueue((box, () => ShowDialog("Save needs mods", MissingSaveMod.Describe(box.Mods),
++            [("Load", () => box.Answer(true)), ("Cancel", () => box.Answer(false))], () => box.Answer(false))));
++
++    void IShellDialogs.ShowTextEntry(NativeTextEntry entry)
++        => _dialogRequests.Enqueue((entry, () =>
++        {
++            var edit = new LineEdit
++            {
++                Text = entry.Request.InitialText,
++                MaxLength = entry.Request.MaxCharacters ?? 0,
++            };
++            edit.AddThemeFontOverride("font", ShellAssets.Font);
++            edit.AddThemeFontSizeOverride("font_size", InterfacePixels(20));
++            void Cancel() => entry.Answer(false, entry.Request.CurrentText);
++            ShowDialog("Enter a name", "", [("OK", () => entry.Answer(true, edit.Text)), ("Cancel", Cancel)],
++                       Cancel, edit);
++            edit.GrabFocus();
++        }));
++
++    private void ServiceDialogs()
++    {
++        if (_nativeDialog is { IsOpen: false }) CloseDialog();
++        while (_dialog == null && _dialogRequests.TryDequeue(out var pending))
++        {
++            if (!pending.Request.IsOpen) continue;
++            ClearInputSilently();
++            _nativeDialog = pending.Request;
++            pending.Show();
++        }
++    }
++
++    private void ShowDialog(string title, string message, IReadOnlyList<(string Label, Action Answer)> choices,
++                            Action cancel, Control? edit = null)
++    {
++        var backdrop = new ColorRect { Color = new Color(0, 0, 0, 0.55f), ZIndex = 50 };
++        _dialog = backdrop;
++        AddChild(backdrop);
++        backdrop.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
++        var center = new CenterContainer();
++        backdrop.AddChild(center);
++        center.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
++        var panel = new PanelContainer();
++        center.AddChild(panel);
++        var layout = new VBoxContainer { CustomMinimumSize = new Vector2(InterfacePixels(400), 0) };
++        layout.AddThemeConstantOverride("separation", InterfacePixels(12));
++        panel.AddChild(layout);
++        AddLabel(layout, title, 24);
++        if (message.Length != 0)
++        {
++            var scroll = new ScrollContainer
++            {
++                CustomMinimumSize = new Vector2(0, InterfacePixels(100)),
++                HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled,
++            };
++            layout.AddChild(scroll);
++            AddLabel(scroll, message, 18);
++        }
++        if (edit != null) layout.AddChild(edit);
++        var row = new HBoxContainer { Alignment = BoxContainer.AlignmentMode.Center };
++        layout.AddChild(row);
++        foreach (var (label, answer) in choices)
++        {
++            var button = new Button { Text = label, CustomMinimumSize = new Vector2(0, InterfacePixels(50)) };
++            button.AddThemeFontSizeOverride("font_size", InterfacePixels(18));
++            row.AddChild(button);
++            button.Pressed += () => { CloseDialog(); answer(); };
++        }
++        _cancelDialog = () => { CloseDialog(); cancel(); };
++        RefreshGuiTouch();
++    }
++
++    private void AddLabel(Control parent, string text, int fontSize)
++    {
++        var label = new Label
++        {
++            Text = text,
++            SizeFlagsHorizontal = SizeFlags.ExpandFill,
++            AutowrapMode = TextServer.AutowrapMode.WordSmart,
++        };
++        label.AddThemeFontOverride("font", ShellAssets.Font);
++        label.AddThemeFontSizeOverride("font_size", InterfacePixels(fontSize));
++        parent.AddChild(label);
++    }
++
++    private void CloseDialog()
++    {
++        _dialog?.Hide();
++        _dialog?.QueueFree();
++        _dialog = null;
++        _cancelDialog = null;
++        _nativeDialog = null;
++        if (_exitHold) _waits?.SetFrontendModalHold(false);
++        _exitHold = false;
++        RefreshGuiTouch();
++    }
++}
+diff --git a/android/godot/AndroidFfmpegFrameSource.cs b/android/godot/AndroidFfmpegFrameSource.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..45d903419037684b804d6b7e81ddd226f84eaa53
+--- /dev/null
++++ b/android/godot/AndroidFfmpegFrameSource.cs
+@@ -0,0 +1,167 @@
++using Ome.Engine.Devices;
++using Ome.Engine.Hosting;
++using Ome.Engine.Model;
++using Ome.Engine.Sys4;
++
++/// <summary>Sequential, unpaced access to the project-owned FFmpeg C ABI for isolated probes and playback.</summary>
++internal sealed class AndroidFfmpegFrameSource : IFfmpegFrameSource
++{
++    private readonly AndroidFfmpegMovieHandle _handle;
++    private readonly object _decodeLock = new();
++    public FfmpegMovieInfo Info { get; }
++
++    public AndroidFfmpegFrameSource(MoviePayload movie)
++    {
++        ArgumentNullException.ThrowIfNull(movie);
++        byte[] error = new byte[1024];
++        int result = AndroidFfmpegNative.Open(movie.Bytes, (nuint)movie.Bytes.Length,
++            out _handle, out var nativeInfo, error, (nuint)error.Length);
++        if (result != 0 || _handle.IsInvalid)
++        {
++            _handle?.Dispose();
++            throw new InvalidDataException(
++                $"FFmpeg movie open failed for {movie.Name}: {AndroidFfmpegNative.DecodeUtf8(error)}");
++        }
++        Info = new FfmpegMovieInfo(nativeInfo.Width, nativeInfo.Height, nativeInfo.StopTimeMs,
++            nativeInfo.FrameRateNumerator, nativeInfo.FrameRateDenominator, nativeInfo.HasAudio != 0,
++            nativeInfo.AudioSampleRate, nativeInfo.AudioChannels, nativeInfo.AudioFrameSamples);
++        if (Info.Width <= 0 || Info.Height <= 0 || Info.StopTimeMs <= 0)
++        {
++            _handle.Dispose();
++            throw new InvalidDataException(
++                $"FFmpeg returned invalid metadata for {movie.Name}: {Info.Width}x{Info.Height}, {Info.StopTimeMs} ms");
++        }
++        if (Info.HasAudio && (Info.AudioSampleRate <= 0 || Info.AudioChannels != 2
++                              || Info.AudioFrameSamples <= 0))
++        {
++            _handle.Dispose();
++            throw new InvalidDataException(
++                $"FFmpeg returned invalid audio metadata for {movie.Name}: " +
++                $"{Info.AudioSampleRate} Hz, {Info.AudioChannels} channels, {Info.AudioFrameSamples} frames");
++        }
++    }
++
++    public void Seek(long positionMs)
++    {
++        int result;
++        string? error = null;
++        lock (_decodeLock)
++        {
++            ObjectDisposedException.ThrowIf(_handle.IsClosed, this);
++            result = AndroidFfmpegNative.Seek(_handle, Math.Max(0, positionMs));
++            if (result != 0) error = AndroidFfmpegNative.LastError(_handle);
++        }
++        if (result != 0)
++            throw new InvalidDataException($"FFmpeg movie seek failed: {error}");
++    }
++
++    public bool TryDecodeNextVideoFrame(out FfmpegVideoFrame frame)
++    {
++        byte[] pixels = new byte[checked(Info.Width * Info.Height * 4)];
++        int result;
++        long ptsMs;
++        string? error = null;
++        lock (_decodeLock)
++        {
++            ObjectDisposedException.ThrowIf(_handle.IsClosed, this);
++            result = AndroidFfmpegNative.DecodeVideo(
++                _handle, pixels, (nuint)pixels.Length, out ptsMs);
++            if (result != AndroidFfmpegNative.EndOfFile && result != AndroidFfmpegNative.Frame)
++                error = AndroidFfmpegNative.LastError(_handle);
++        }
++        if (result == AndroidFfmpegNative.EndOfFile)
++        {
++            frame = default!;
++            return false;
++        }
++        if (result != AndroidFfmpegNative.Frame)
++            throw new InvalidDataException($"FFmpeg movie decode failed: {error}");
++        frame = new FfmpegVideoFrame(new RgbaImage(Info.Width, Info.Height, pixels), ptsMs);
++        return true;
++    }
++
++    public bool TryDecodeNextAudioChunk(out FfmpegAudioChunk chunk)
++    {
++        if (!Info.HasAudio)
++        {
++            chunk = default!;
++            return false;
++        }
++
++        int capacity = Math.Max(Info.AudioFrameSamples, 1);
++        while (true)
++        {
++            float[] samples = new float[checked(capacity * 2)];
++            int result;
++            int frameCount;
++            long ptsMs;
++            string? error = null;
++            lock (_decodeLock)
++            {
++                ObjectDisposedException.ThrowIf(_handle.IsClosed, this);
++                result = AndroidFfmpegNative.DecodeAudio(
++                    _handle, samples, (nuint)capacity, out frameCount, out ptsMs);
++                if (result != AndroidFfmpegNative.EndOfFile
++                    && result != AndroidFfmpegNative.Frame
++                    && result != AndroidFfmpegNative.BufferTooSmall)
++                    error = AndroidFfmpegNative.LastError(_handle);
++            }
++            if (result == AndroidFfmpegNative.EndOfFile)
++            {
++                chunk = default!;
++                return false;
++            }
++            if (result == AndroidFfmpegNative.BufferTooSmall)
++            {
++                if (frameCount <= capacity)
++                    throw new InvalidDataException("FFmpeg audio decode reported an invalid required buffer size");
++                capacity = frameCount;
++                continue;
++            }
++            if (result != AndroidFfmpegNative.Frame)
++                throw new InvalidDataException($"FFmpeg movie audio decode failed: {error}");
++            if (frameCount <= 0 || frameCount > capacity)
++                throw new InvalidDataException($"FFmpeg returned invalid audio frame count {frameCount}");
++            if (frameCount != capacity) Array.Resize(ref samples, checked(frameCount * 2));
++            chunk = new FfmpegAudioChunk(samples, frameCount, ptsMs);
++            return true;
++        }
++    }
++
++    public void Dispose()
++    {
++        lock (_decodeLock) _handle.Dispose();
++    }
++}
++
++internal sealed class AndroidFfmpegDecoderFactory(FrameClock clock) : IMovieDecoderFactory
++{
++    public IMovieDecoder Open(string name, byte[] bytes, long initialPositionMs = 0, long? presentationDurationMs = null)
++    {
++        var source = new AndroidFfmpegFrameSource(new MoviePayload(name, bytes));
++        return new FfmpegMovieDecoder(source, source.Info.HasAudio ? null : new AndroidMoviePacingClock(clock),
++                                      initialPositionMs, presentationDurationMs);
++    }
++
++    // Video without audio follows the same pausable time as the engine.
++    private sealed class AndroidMoviePacingClock(FrameClock clock) : IMoviePacingClock
++    {
++        private long _started = -1;
++
++        public void StartPresentation()
++        {
++            Interlocked.CompareExchange(ref _started, clock.NowMs, -1);
++        }
++
++        public bool WaitUntil(long elapsedMilliseconds, WaitHandle cancellation)
++        {
++            StartPresentation();
++            while (true)
++            {
++                long remaining = elapsedMilliseconds - (clock.NowMs - Interlocked.Read(ref _started));
++                if (remaining <= 0) return true;
++                if (cancellation.WaitOne((int)Math.Min(remaining, 25))) return false;
++            }
++        }
++    }
++}
+diff --git a/android/godot/AndroidFfmpegNative.cs b/android/godot/AndroidFfmpegNative.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..37d857f1b9efed64fade2de2a84cf6ae947d50ad
+--- /dev/null
++++ b/android/godot/AndroidFfmpegNative.cs
+@@ -0,0 +1,174 @@
++using Microsoft.Win32.SafeHandles;
++using System.Runtime.InteropServices;
++
++internal static class AndroidFfmpegNative
++{
++    internal const int EndOfFile = 0;
++    internal const int Frame = 1;
++    internal const int BufferTooSmall = -3;
++    private const string LibraryName = "libome_movie_ffmpeg.so";
++
++    [StructLayout(LayoutKind.Sequential)]
++    internal struct NativeInfo
++    {
++        public int Width;
++        public int Height;
++        public long StopTimeMs;
++        public int FrameRateNumerator;
++        public int FrameRateDenominator;
++        public int HasAudio;
++        public int AudioSampleRate;
++        public int AudioChannels;
++        public int AudioFrameSamples;
++    }
++
++    internal static string DecodeUtf8(byte[] buffer)
++    {
++        int length = Array.IndexOf(buffer, (byte)0);
++        if (length < 0) length = buffer.Length;
++        return System.Text.Encoding.UTF8.GetString(buffer, 0, length);
++    }
++
++    internal static string LastError(AndroidFfmpegMovieHandle handle)
++    {
++        IntPtr text = LastErrorNative(handle);
++        return text == IntPtr.Zero ? "unknown decoder error" : Marshal.PtrToStringUTF8(text) ?? "unknown decoder error";
++    }
++
++    internal static uint AbiVersion() => AbiVersionNative();
++
++    /// <summary>The ABI this binding speaks: 4 adds <see cref="SoundDecode"/>.</summary>
++    internal const uint SupportedAbiVersion = 4;
++
++    internal static bool TryGetAvailability(out string? reason) => TryGetAvailability(AbiVersion, out reason);
++
++    internal static bool TryGetAvailability(Func<uint> readAbi, out string? reason)
++    {
++        try
++        {
++            uint abi = readAbi();
++            reason = abi == SupportedAbiVersion ? null : $"{LibraryName} reports ABI {abi}; expected {SupportedAbiVersion}.";
++        }
++        catch (Exception error) when (IsLinkError(error))
++        {
++            reason = $"{LibraryName}: {error.Message}";
++        }
++        return reason == null;
++    }
++
++    private static bool IsLinkError(Exception error) =>
++        error is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException
++            or PlatformNotSupportedException;
++
++    internal sealed record Pcm(byte[] Bytes, int SampleRate, int Channels);
++
++    internal static Pcm? TryDecodeSound(byte[] bytes, bool available, out string? error)
++    {
++        if (!available)
++        {
++            error = $"{LibraryName} ABI {SupportedAbiVersion} is unavailable.";
++            return null;
++        }
++
++        var message = new byte[1024];
++        IntPtr pcm = IntPtr.Zero;
++        try
++        {
++            int result = SoundDecode(bytes, (nuint)bytes.Length, out pcm, out NativeSoundInfo info,
++                                     message, (nuint)message.Length);
++            if (result != 0)
++            {
++                error = DecodeUtf8(message);
++                return null;
++            }
++            if (pcm == IntPtr.Zero || info.FrameCount <= 0 || info.Channels is not (1 or 2)
++                || info.SampleRate <= 0 || info.FrameCount > Array.MaxLength / (info.Channels * sizeof(short)))
++            {
++                error = $"Invalid PCM metadata ({info.SampleRate} Hz, {info.Channels} channels, {info.FrameCount} frames).";
++                return null;
++            }
++            int size = (int)(info.FrameCount * info.Channels * sizeof(short));
++            var data = new byte[size];
++            Marshal.Copy(pcm, data, 0, size);
++            error = null;
++            return new Pcm(data, info.SampleRate, info.Channels);
++        }
++        catch (Exception exception) when (IsLinkError(exception))
++        {
++            error = exception.Message;
++            return null;
++        }
++        finally
++        {
++            if (pcm != IntPtr.Zero) SoundFree(pcm);
++        }
++    }
++
++    [StructLayout(LayoutKind.Sequential)]
++    internal struct NativeSoundInfo
++    {
++        public int SampleRate;
++        public int Channels;
++        public long FrameCount;
++    }
++
++    [DllImport(LibraryName, EntryPoint = "ome_sound_decode", CallingConvention = CallingConvention.Cdecl)]
++    internal static extern int SoundDecode(
++        [In] byte[] bytes,
++        nuint length,
++        out IntPtr pcm,
++        out NativeSoundInfo info,
++        [Out] byte[] errorBuffer,
++        nuint errorBufferSize);
++
++    [DllImport(LibraryName, EntryPoint = "ome_sound_free", CallingConvention = CallingConvention.Cdecl)]
++    internal static extern void SoundFree(IntPtr pcm);
++
++    [DllImport(LibraryName, EntryPoint = "ome_movie_abi_version", CallingConvention = CallingConvention.Cdecl)]
++    private static extern uint AbiVersionNative();
++
++    [DllImport(LibraryName, EntryPoint = "ome_movie_open", CallingConvention = CallingConvention.Cdecl)]
++    internal static extern int Open(
++        [In] byte[] bytes,
++        nuint length,
++        out AndroidFfmpegMovieHandle movie,
++        out NativeInfo info,
++        [Out] byte[] errorBuffer,
++        nuint errorBufferSize);
++
++    [DllImport(LibraryName, EntryPoint = "ome_movie_decode_video", CallingConvention = CallingConvention.Cdecl)]
++    internal static extern int DecodeVideo(
++        AndroidFfmpegMovieHandle movie,
++        [Out] byte[] rgba,
++        nuint rgbaSize,
++        out long presentationTimeMs);
++
++    [DllImport(LibraryName, EntryPoint = "ome_movie_seek", CallingConvention = CallingConvention.Cdecl)]
++    internal static extern int Seek(
++        AndroidFfmpegMovieHandle movie,
++        long positionMs);
++
++    [DllImport(LibraryName, EntryPoint = "ome_movie_decode_audio", CallingConvention = CallingConvention.Cdecl)]
++    internal static extern int DecodeAudio(
++        AndroidFfmpegMovieHandle movie,
++        [Out] float[] stereo,
++        nuint frameCapacity,
++        out int frameCount,
++        out long presentationTimeMs);
++
++    [DllImport(LibraryName, EntryPoint = "ome_movie_last_error", CallingConvention = CallingConvention.Cdecl)]
++    private static extern IntPtr LastErrorNative(AndroidFfmpegMovieHandle movie);
++
++    [DllImport(LibraryName, EntryPoint = "ome_movie_close", CallingConvention = CallingConvention.Cdecl)]
++    internal static extern void Close(IntPtr movie);
++}
++
++internal sealed class AndroidFfmpegMovieHandle : SafeHandleZeroOrMinusOneIsInvalid
++{
++    private AndroidFfmpegMovieHandle() : base(ownsHandle: true) { }
++    protected override bool ReleaseHandle()
++    {
++        AndroidFfmpegNative.Close(handle);
++        return true;
++    }
++}
+diff --git a/android/godot/AndroidGameSession.cs b/android/godot/AndroidGameSession.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..03dee2d9cfd2ecc23511c6b2e7c6b5fb0bda3c80
+--- /dev/null
++++ b/android/godot/AndroidGameSession.cs
+@@ -0,0 +1,356 @@
++using Godot;
++using Ome.Android.Hosting;
++using Ome.Engine.Devices;
++using Ome.Engine.Diagnostics;
++using Ome.Engine.Hosting;
++using Ome.Engine.Model;
++using Ome.Engine.Modding;
++using Ome.Engine.Natives;
++using Ome.Engine.Persistence;
++using Ome.Engine.Profiles;
++using Ome.Engine.Sys4;
++using Ome.Engine.Text;
++using Ome.Engine.Vm;
++using Ome.Mods.Launch;
++using Ome.Scripting.Lua;
++using Audio = Ome.Engine.Natives.Audio;
++using Script = Ome.Engine.Model.Script;
++
++public partial class AndroidMain
++{
++    private readonly FrameClock _clock = FrameClock.StartRealTime();
++    private RunLock? _runLock;
++    private Thread? _engineThread;
++    private volatile bool _vmDone;
++    private Exception? _vmFailure;
++    private VirtualMachine? _vm;
++    private InputAndWaits? _waits;
++    private Movies? _movies;
++    private TextManager? _text;
++    private SavesAndSettings? _saves;
++    private AndroidSaveStore? _androidSaveStore;
++    private ShellServices? _shell;
++    private Scripting? _scripting;
++    private LazyModRuntime? _luaRuntime;
++    private AndroidGlyphRasterizer? _rasterizer;
++    private PageLocatorState? _locator;
++    private bool _ffmpeg;
++    private int _renderFrame;
++    private int _loggedPages;
++
++    private void StartSession(AndroidGameInstall install, AndroidLaunchConfig config)
++    {
++        string userDirectory = ProjectSettings.GlobalizePath("user://");
++        ResolvedRun run = RunResolver.Resolve(install.Arguments, userDirectory, machineFolder: userDirectory);
++        string[] args = run.Arguments.ToArray();
++        Sys4AssetCatalog catalog = install.Catalog;
++        var identity = new GameCatalogIdentity(catalog.Magic, catalog.Title);
++        SelectedGameProfile selected = GameProfileSelection.Resolve(args, identity);
++        EngineBuild build = EngineBuilds.ForProfile(selected.Profile);
++        var settings = catalog.StartupSettings;
++        var persistence = ResolvedGamePersistence.Resolve(selected, build.Rules.Saves, settings,
++                                                            userDirectory, ArgumentValue(args, "--data-root"));
++        if (!RunLock.TryAcquire(persistence.ProfileRoot, markStart: true, out _runLock, out var refusal))
++            throw new IOException(refusal!.Message);
++        if (_runLock.Warning is { } warning) GD.PushWarning($"[startup] {warning}");
++
++        var assetOptions = AssetLaunchOptions.Resolve(args, install.Root);
++        IAssetStore assetStore = new Sys4AssetStore(catalog, install.Root, assetOptions.LooseRoots.ToArray());
++        _luaRuntime = LuaModRuntime.Lazy();
++        if (!LinkMods(args, userDirectory, selected, persistence, run, install.CatalogPath,
++                      catalog, assetStore, _luaRuntime, out _modLayer, out _))
++            throw new InvalidDataException($"Mod linking failed. See {persistence.DiagnosticsDirectory}.");
++        Sys4AssetCatalog baseCatalog = catalog;
++        IAssetStore baseStore = assetStore;
++        LanguageAssetStore? languageAssets = null;
++        string[] looseRoots = [.. assetOptions.LooseRoots];
++        if (_modLayer != null)
++        {
++            catalog = Sys4AssetCatalog.Load(install.CatalogPath, [_modLayer.CatalogDirectory]);
++            looseRoots = [_modLayer.LooseRoot, .. assetOptions.LooseRoots];
++            assetStore = new Sys4AssetStore(catalog, install.Root, looseRoots);
++            if (_modLayer.LanguageAssets is { Count: > 0 } languageTable)
++                assetStore = languageAssets = new LanguageAssetStore(assetStore, languageTable);
++        }
++
++        var shared = new SharedProfile();
++        ConfigurePersistence(persistence, shared, settings, build);
++        SetSafSession(install.Root, selected.Profile.Id);
++        shared.ConfigureCatalogUnlockSlots(catalog.RawSlots.Count, catalog.AppendPacks.Select(
++            pack => new KeyValuePair<int, int>(pack.Key, pack.Value.RawSlots.Count)));
++        var tracked = new CatalogTrackingAssetStore(assetStore, entry => shared.MarkCatalogResourceOpened(entry.PackedId));
++        bool allowBmp = assetOptions.AllowBmpAsAgf || AndroidGameLaunch.HasBmpImages(looseRoots);
++        if (allowBmp) GD.Print("[assets] Loose .AGF files that hold a BMP are read as images.");
++        var resources = new ResourceMap(catalog, tracked, PrintWarning, allowBmp);
++        OpcodeTable table = OmeRuntimeMetadata.LoadOpcodeTable(build.AbiId);
++        var scripts = new Sys4ScriptProvider(table, catalog, tracked);
++        string bootName = selected.Profile.NaturalBootScript;
++        string? requestedScene = ArgumentValue(args, "--scene");
++        string sceneName = requestedScene == null ? bootName : Path.GetFileNameWithoutExtension(requestedScene) + ".BIN";
++        DebugSceneLaunchPolicy? hosted = !sceneName.Equals(bootName, StringComparison.OrdinalIgnoreCase)
++            ? selected.Profile.DebugSceneLaunch : null;
++        if (hosted != null && sceneName.Equals(hosted.CoordinatorScript, StringComparison.OrdinalIgnoreCase))
++            throw new ArgumentException($"The game uses {sceneName} as its scene coordinator.");
++        Script script = scripts.RequireByName(hosted?.RootScript ?? sceneName);
++        _locator = new PageLocatorState(Path.GetFileNameWithoutExtension(sceneName), null);
++
++        _clock.Speed = 1;
++        SetupGameView(catalog.LogicalCanvas, ArgumentValue(args, "--render-backend") != "software");
++        CreateAudioChannels();
++        SkipAndAuto skip = SkipAndAuto.WithSystemClock(GodotVmOptions.CreateSkipAndAuto(settings));
++        if (SettingsStore is { } messageSettings) skip.ReadSettings(messageSettings);
++        var audio = new Audio(this, new ResourceAudioAssets(resources, PrintWarning), _clock, skip,
++                              _audioMixerSettings, SettingsStore, rules: build.Rules.Audio,
++                              volumeLimits: settings.VolumeLimits);
++        var tick = new EngineTick(audio);
++        var policy = LoadAndroidTextPolicy(selected.Profile.MetadataReferences.GetValueOrDefault("portableTextRendering"));
++        AndroidTextSetup textSetup = PrepareTextLanguage(install, config, selected.Profile.Id, catalog, assetStore,
++            looseRoots, baseCatalog, baseStore, table);
++        _rasterizer = CreateAndroidRasterizer(policy, textSetup.PrefersChineseFont);
++        GameFont? gameFont = GameFont.Load(catalog, tracked, PrintWarning);
++        if (gameFont != null) gameFont.AddTo(_rasterizer);
++
++        var graphics = new Graphics(resources, _clock, catalog.LogicalCanvas, print: PrintWarning)
++        {
++            DrawingGlyphs = () => _rasterizer,
++            SpriteAlphaTest = build.Rules.Gfx.SpriteAlphaTest,
++            GuardsFrameSurface = build.Rules.Gfx.GuardsFrameSurface,
++            CameraHandsEffectsTheView = build.Rules.Gfx.CameraHandsEffectsTheView,
++            DirectXToolKitEffects = build.Rules.Gfx.DirectXToolKitEffects,
++            PlainLeafStep = build.Rules.Gfx.PlainLeafStep,
++            Direct3D11PixelCentres = build.Rules.Gfx.Direct3D11PixelCentres,
++            Live2DCubism3 = build.Rules.Gfx.Live2DCubism3,
++            PixelShaderLevel = Graphics.PixelShaderLevelFor(SettingsStore?.LoadInt("display", "PixelShader", -1) ?? -1),
++            TextureBits = SettingsStore?.LoadInt("display", "TextureBit", 32) ?? 32,
++        };
++        _ffmpeg = AndroidFfmpegNative.TryGetAvailability(out string? nativeError);
++        if (!_ffmpeg) GD.PushWarning($"[movie] Movies.Headless selected. {nativeError}");
++        _movies = _ffmpeg
++            ? new Movies(graphics, new ResourceMovieAssets(resources), new AndroidFfmpegDecoderFactory(_clock),
++                         new AndroidMovieAudioStreamDevice(this, AudioServer.GetOutputLatency()),
++                         settings.DependMovieSound, print: PrintWarning, streamVolumeDb: audio.MovieStreamVolumeDb)
++            : Movies.Headless(graphics);
++
++        var textRules = build.Rules.Text;
++        _text = new TextManager(
++            graphics, skip, _clock,
++            new TextDevices(_rasterizer, textRules.GlyphCoverage,
++                GameplayCacheCapacity: policy.GlyphMaskCacheCapacity,
++                Presented: () => _rasterizer, PresentedCacheCapacity: policy.GlyphMaskCacheCapacity,
++                FontFamilies: AndroidFontFamilies(settings), FontMetrics: _rasterizer),
++            textRules.Ruby.For(settings, SettingsStore?.RubyShiftMode),
++            blankExtentMode: settings.BlankExtentMode == 1,
++            settings: SettingsStore, locator: _locator,
++            lineEnd: textRules.LineEnd.For(settings),
++            extendedGlyphFace: textRules.ExtendedGlyphFace,
++            aspectCalibration: textRules.AspectCalibration,
++            publisherGrowsGlyphCells: textRules.PublisherGrowsGlyphCells,
++            publisherMovesAliasedEffectGlyphs: textRules.PublisherMovesAliasedEffectGlyphs,
++            layoutPublishersGrowOnce: textRules.LayoutPublishersGrowOnce,
++            dashStrip: textRules.DashStrip,
++            liveTextRedraw: textRules.LiveTextRedraw,
++            liveTextRedrawFirstLayout: textRules.LiveTextRedrawFirstLayout,
++            liveTextRedrawClearsEmptyLayouts: textRules.LiveTextRedrawClearsEmptyLayouts,
++            fontSizes: textRules.FontSizes, redrawRestartsPen: textRules.RedrawRestartsPen);
++
++        _shell = new ShellServices(SettingsStore, window: this, dialogs: this, print: PrintWarning);
++        _shell.StartScreenMode(windowedArgument: false);
++        _waits = new InputAndWaits(skip, audio, tick, graphics, _movies, _shell, _text, _clock, _locator,
++                                   synchronizeExplicitPresentation: true, settings: SettingsStore, cursors: resources,
++                                   cursor: this)
++        {
++            ClickOnUp = settings.ClickOnUp,
++            WheelAdvanceBits = build.Rules.Input.WheelAdvanceBits,
++            EffectSkipBits = build.Rules.Input.EffectSkipBits,
++            WheelKeyDownAction = settings.WheelKeyDownAction,
++        };
++        VmOptions options = GodotVmOptions.Create(false, false, settings) with
++        {
++            ProfileId = selected.Profile.Id,
++            ProbeMode = selected.ProbeMode,
++        };
++        _scripting = new Scripting(new ScriptMemory(options.NativeStringCodePage, graphics.GameRandom), new ScriptingSetup
++        {
++            Runtime = _luaRuntime,
++            Stack = _modLayer?.LuaStack ?? ModRuntimeStack.Empty,
++            Plan = _modLayer?.HookPlan ?? HookPlan.Empty,
++            Sites = _modLayer?.ScriptSites ?? UnchangedScriptSites.Instance,
++            DiagnosticsDirectory = persistence.DiagnosticsDirectory,
++            StampedMods = StampedMods,
++            ConsoleLayout = () => Ome.Mods.Packages.ShippedPackages.BaseLayoutOf(selected.Profile.Id),
++        });
++        _waits.ServiceAfterRequests(_scripting.ServiceRequests);
++        _vm = new VirtualMachine(script, table, _waits, options, scripts, new GodotTraceSink(_locator),
++                                 saves: _saves, shell: _shell, build: build, skipAndAuto: skip, audio: audio,
++                                 tick: tick, graphics: graphics, movies: _movies, text: _text, scripting: _scripting);
++        if (hosted != null)
++        {
++            Script destination = scripts.RequireByName(sceneName);
++            var writes = hosted.CoordinatorWrites.ToDictionary(seed => seed.Address, seed => seed.Value);
++            writes[hosted.PackedScriptIdAddress] = destination.PackedId;
++            _vm.HostScene(new HostedSceneEntry(hosted.CoordinatorScript, destination.PackedId, writes));
++        }
++
++        GD.Print($"[android-startup] profile={selected.Profile.Id} script={build.AbiId} " +
++                 $"canvas={graphics.Canvas.Width}x{graphics.Canvas.Height} click-on-up={settings.ClickOnUp} " +
++                 $"movies={(_ffmpeg ? "ffmpeg-4" : "headless")} root={install.Root}");
++        ApplyTextLanguage(textSetup, graphics, languageAssets);
++        _vmDone = false;
++        _vmFailure = null;
++        _renderFrame = 0;
++        _loggedPages = 0;
++        if (!persistence.WritesEnabled)
++        {
++            string reason = persistence.ReadOnlyReason ?? "The active game profile disables save writes.";
++            GD.PushWarning($"[android-save] Read-only: {reason}");
++            ShowDialog("Save storage is read-only", reason, [("OK", () => { })], () => { });
++        }
++        _engineThread = new Thread(() =>
++        {
++            try { _waits.RunEngine(() => _vm.Run()); }
++            catch (Exception error) { _vmFailure = error; }
++            finally { _vmDone = true; }
++        }, 8 << 20) { Name = "OME Android VM", IsBackground = true };
++        _engineThread.Start();
++    }
++
++    private void ConfigurePersistence(ResolvedGamePersistence persistence, SharedProfile shared,
++                                      Sys4StartupSettings startup, EngineBuild build)
++    {
++        INativeDatStore? saves = null;
++        Sys4RegIniStore? settings = null;
++        _audioMixerSettings = new AudioMixerSettings();
++        if (persistence.WritesEnabled)
++        {
++            var native = persistence.CreateNativeDatStore()
++                ?? throw new InvalidOperationException("The profile did not create a save store.");
++            _androidSaveStore = new AndroidSaveStore(persistence.NativePaths.SaveDirectory,
++                StampSaves(native, persistence), message => GD.Print($"[android-save] {message}"));
++            GD.Print($"[android-save] Directory: {persistence.NativePaths.SaveDirectory}");
++            _androidSaveStore.Recover();
++            saves = _androidSaveStore;
++            foreach (SharedProfileLoadFailure failure in shared.LoadRecovering(saves))
++            {
++                GD.PushWarning($"[save] {failure.File}: {failure.Error.Message}");
++                try
++                {
++                    foreach (string isolated in saves.SetAsideUnreadable(failure.File))
++                        GD.Print($"[android-save] Isolated {isolated}");
++                }
++                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
++                {
++                    GD.PushWarning($"[save] Could not move the unreadable profile: {error.Message}");
++                }
++            }
++            try
++            {
++                settings = Sys4RegIniStore.ForPath(startup, persistence.NativePaths.Sys4RegIniPath, build.Rules.Settings);
++                _audioMixerSettings = settings.Load();
++                shared.ReadMessageSkipEnabled = settings.LoadReadTextSkip();
++            }
++            catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
++            {
++                GD.PushWarning($"[settings] Using native defaults: {error.Message}");
++            }
++            _audioMixerSettings.Changed += PersistAudioMixerSettings;
++        }
++        _saves = new SavesAndSettings(shared, saves, settings);
++    }
++
++    private void ServiceSession()
++    {
++        if (_waits == null || _safRestartAfterRestore) return;
++        if (_vmDone)
++        {
++            if (_vmFailure != null) StartupFailed(_vmFailure);
++            else if (_vm?.HaltReason is "exit-request" or "exit") Finish(0);
++            else StartupFailed(new InvalidOperationException($"The game stopped: {_vm?.HaltReason}"));
++            return;
++        }
++
++        ServiceInput();
++        ServiceDialogs();
++        ServiceAudio();
++        _shell?.ServiceFrame();
++        _movies?.ServiceFrame(++_renderFrame);
++        FrameDescription? frame = _waits.RunFrameTurn(null, null, null, 4, out _);
++        if (frame != null) PresentFrame(frame);
++        if (_waits.Pages > _loggedPages)
++        {
++            _loggedPages = _waits.Pages;
++            GD.Print($"[android-game] page={_loggedPages}");
++        }
++    }
++
++    private void StopSession()
++    {
++        _vm?.RequestStop();
++        _waits?.Stop();
++        if (_engineThread is { } worker && !worker.Join(TimeSpan.FromSeconds(5)))
++        {
++            // The VM still owns devices and the save directory. Process exit releases its lock safely.
++            GD.PushError("[android-game] VM did not stop within 5 seconds.");
++            System.Environment.Exit(3);
++        }
++        try
++        {
++            if (_engineThread != null && _vm != null && _text != null && _saves != null)
++            {
++                if (_saves.FlushMessageSettingsOnShutdown(_text, _vm.SkipAndAuto) is { } settingsError)
++                    GD.PushWarning($"[settings] {settingsError}");
++                if (!_safRestartAfterRestore)
++                {
++                    SharedProfileShutdownFlushResult flush = _saves.FlushSharedProfileOnShutdown();
++                    if (flush.Outcome == SharedProfileShutdownFlushOutcome.Failed)
++                        GD.PushWarning($"[save] {flush.Error}");
++                }
++            }
++        }
++        finally
++        {
++            _engineThread = null;
++            _waits = null;
++            _vm = null;
++            try
++            {
++                CloseDialog();
++                ResetInputState();
++                _buttonsToClear = 0;
++                _keysToClear.Clear();
++                _dialogRequests.Clear();
++                _movies?.Shutdown();
++                _movies = null;
++                CloseAudioPlayers();
++                CloseGameView();
++                _rasterizer?.Dispose();
++                _rasterizer = null;
++                _scripting?.Dispose();
++                _scripting = null;
++                _luaRuntime?.Dispose();
++                _luaRuntime = null;
++                _locator?.Dispose();
++                _locator = null;
++                _modLayer = null;
++                _shell = null;
++                _saves = null;
++                _androidSaveStore = null;
++                _safRestartAfterRestore = false;
++                _safRunningRoot = _safRunningGame = null;
++                _text = null;
++            }
++            finally
++            {
++                _runLock?.Dispose();
++                _runLock = null;
++            }
++        }
++    }
++
++    private static string? ArgumentValue(string[] args, string name)
++    {
++        int index = Array.LastIndexOf(args, name);
++        return index >= 0 && index + 1 < args.Length ? args[index + 1] : null;
++    }
++
++    private static void PrintWarning(string message) => GD.Print(message);
++}
+diff --git a/android/godot/AndroidGlyphRasterizer.cs b/android/godot/AndroidGlyphRasterizer.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..44c547b56339be7662c37018e21904dcd969e704
+--- /dev/null
++++ b/android/godot/AndroidGlyphRasterizer.cs
+@@ -0,0 +1,122 @@
++using Godot;
++using Ome.Android.Hosting;
++using Ome.Engine.Text;
++
++/// <summary>
++/// The shared Godot rasterizer as Android uses it: glyphs keep the game's cell (<see cref="AndroidGlyphMetrics"/>),
++/// Han characters the Japanese font lacks (all of them while Chinese text is shown) come from the system's CJK font,
++/// and a character no font has draws blank instead of stopping the game.
++/// </summary>
++internal sealed class AndroidGlyphRasterizer(GodotTextServerGlyphMaskRasterizer primary,
++                                             Func<GodotTextServerGlyphMaskRasterizer?> createChinese,
++                                             OpenTypeFace japanese, bool preferChinese)
++    : IIdentifiedGlyphMaskRasterizer, ILanguageFontRasterizer, IGameFontRasterizer, IFontMetricsProbe, IDisposable
++{
++    private readonly object _gate = new();
++    private readonly HashSet<string> _gameFaces = new(StringComparer.OrdinalIgnoreCase);
++    private readonly HashSet<int> _missing = [];
++    private Func<string, IReadOnlyList<string>?>? _languageFonts;
++    private GodotTextServerGlyphMaskRasterizer? _chinese;
++    private bool _chineseCreated;
++
++    public GlyphRasterizerBackendInfo BackendInfo => primary.BackendInfo;
++
++    public GlyphMask Rasterize(GlyphRasterRequest request)
++    {
++        ArgumentNullException.ThrowIfNull(request);
++        // A vertical glyph is turned from the horizontal one, so fit the horizontal one first.
++        GlyphRasterRequest horizontal = request.Vertical ? request with { Vertical = false } : request;
++        GlyphMask mask = AndroidGlyphMetrics.Fit(Draw(horizontal), request.PixelHeight);
++        return request.Vertical ? VerticalGlyphs.FromHorizontal(mask, request) : mask;
++    }
++
++    private GlyphMask Draw(GlyphRasterRequest request)
++    {
++        int scalar = request.UnicodeScalar;
++        bool han = IsEastAsian(scalar);
++        bool chineseFirst;
++        lock (_gate)
++        {
++            chineseFirst = !_gameFaces.Contains(request.FontFace)
++                           && (preferChinese && (han || scalar is >= 0x2010 and <= 0x2027)
++                               || han && japanese.GlyphIndex(scalar) == 0);
++        }
++        if (chineseFirst && TryDraw(Chinese(), request) is { } chinese) return chinese;
++        if (TryDraw(primary, request) is { } mask) return mask;
++        if (!chineseFirst && scalar >= 0x80 && TryDraw(Chinese(), request) is { } fallback) return fallback;
++
++        lock (_gate)
++            if (_missing.Add(scalar)) GD.PushWarning($"[text] No Android font has U+{scalar:X4}; it draws blank.");
++        return primary.Rasterize(new GlyphRasterRequest(request.FontFace, request.PixelHeight, request.RequestedWidth,
++            request.Weight, 0x3000, 0x8140, request.Policy, request.Antialias));
++    }
++
++    private static GlyphMask? TryDraw(GodotTextServerGlyphMaskRasterizer? rasterizer, GlyphRasterRequest request)
++    {
++        if (rasterizer == null) return null;
++        try
++        {
++            return rasterizer.Rasterize(request);
++        }
++        catch (InvalidOperationException)
++        {
++            return null;   // The chain has no glyph for this character.
++        }
++    }
++
++    private GodotTextServerGlyphMaskRasterizer? Chinese()
++    {
++        lock (_gate)
++        {
++            if (_chineseCreated) return _chinese;
++            _chineseCreated = true;
++            _chinese = createChinese();
++            if (_languageFonts != null) _chinese?.UseLanguageFonts(_languageFonts);
++            return _chinese;
++        }
++    }
++
++    private static bool IsEastAsian(int scalar)
++        => scalar is >= 0x2e80 and <= 0x9fff or >= 0xf900 and <= 0xfaff or >= 0xff00 and <= 0xffef
++            or >= 0x20000 and <= 0x2ffff;
++
++    public FontProbeMetrics Measure(string faceName, int pixelHeight, int width, int weight, ushort code)
++        => Fit(primary.Measure(faceName, pixelHeight, width, weight, code), pixelHeight);
++
++    public FontProbeMetrics MeasureReference(int pixelHeight, int width, int weight, ushort code)
++        => Fit(primary.MeasureReference(pixelHeight, width, weight, code), pixelHeight);
++
++    private static FontProbeMetrics Fit(FontProbeMetrics metrics, int pixelHeight)
++        => pixelHeight > 0 && metrics.Height > pixelHeight ? metrics with { Height = pixelHeight } : metrics;
++
++    public EnumeratedFontFamily? Replacement(string faceName) => primary.Replacement(faceName);
++
++    public void UseLanguageFonts(Func<string, IReadOnlyList<string>?>? fontsFor)
++    {
++        lock (_gate)
++        {
++            _languageFonts = fontsFor;
++            primary.UseLanguageFonts(fontsFor);
++            _chinese?.UseLanguageFonts(fontsFor);
++        }
++    }
++
++    public void AddGameFont(string faceName, byte[] fontFile)
++    {
++        lock (_gate)
++        {
++            _gameFaces.Add(faceName);
++            primary.AddGameFont(faceName, fontFile);
++        }
++    }
++
++    public void Dispose()
++    {
++        lock (_gate)
++        {
++            primary.Dispose();
++            _chinese?.Dispose();
++            _chinese = null;
++        }
++    }
++}
+diff --git a/android/godot/AndroidInputDevice.cs b/android/godot/AndroidInputDevice.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1817237630515515104f79955673350afccb393d
+--- /dev/null
++++ b/android/godot/AndroidInputDevice.cs
+@@ -0,0 +1,193 @@
++using Godot;
++using Ome.Engine.Hosting;
++
++public partial class AndroidMain
++{
++    private const int MouseFinger = int.MaxValue;
++    private const int EmulatedEventDevice = -1;
++    private const int ControlKey = 0x11;
++    private readonly HashSet<int> _heldKeys = [];
++    private readonly HashSet<int> _keysToClear = [];
++    private AndroidInputRouter? _touch;
++    private AndroidPoint _lastPointer;
++    private ulong? _rightReleaseAt;
++    private bool _mouseRight;
++    private bool _skipHeld;
++    private int _buttonsToClear;
++
++    private AndroidInputRouter Touch => _touch ??= new AndroidInputRouter(
++        (down, point) => SendPointerButton(0, down, point), SendPointerMove, () => TryClearButtons(1));
++
++    public override void _Input(InputEvent input)
++    {
++        if (_waits == null || _paused || _exiting || _dialog != null || _startupPage != null || SafLibraryVisible) return;
++        ulong now = Time.GetTicksMsec();
++        switch (input)
++        {
++            case InputEventScreenTouch touch:
++                RouteTouch(touch.Index, touch.Position, touch.Pressed, touch.IsCanceled(), now);
++                break;
++            case InputEventScreenDrag drag:
++                Touch.Drag(drag.Index, ToGamePoint(drag.Position), now);
++                break;
++            case InputEventMouseButton { Device: not EmulatedEventDevice } mouse:
++                RouteMouse(mouse, now);
++                break;
++            case InputEventMouseMotion { Device: not EmulatedEventDevice } motion:
++                AndroidPoint? point = ToGamePoint(motion.Position);
++                Touch.Drag(MouseFinger, point, now);
++                if (point is { } hover && !motion.ButtonMask.HasFlag(MouseButtonMask.Left)) SendPointerMove(hover);
++                break;
++            case InputEventKey key when !key.Echo && Win32VirtualKeyTranslator.TryTranslate(key, out int vk):
++                RouteKey(vk, key.Pressed);
++                break;
++            default:
++                return;
++        }
++        GetViewport().SetInputAsHandled();
++    }
++
++    private AndroidPoint? ToGamePoint(Vector2 position)
++        => _canvas.TryMap(position.X, position.Y, out AndroidPoint point) ? point : null;
++
++    private void RouteTouch(int index, Vector2 position, bool down, bool cancelled, ulong now)
++    {
++        if (RouteOverlay(index, position, down, cancelled)) return;
++        if (cancelled)
++        {
++            Touch.Cancel(index);
++            return;
++        }
++        if (down)
++        {
++            if (ServiceSilentInputClear()) Touch.Press(index, ToGamePoint(position), now);
++        }
++        else Touch.Release(index, ToGamePoint(position), now);
++    }
++
++    private void RouteMouse(InputEventMouseButton mouse, ulong now)
++    {
++        if (mouse.ButtonIndex == MouseButton.Left)
++        {
++            RouteTouch(MouseFinger, mouse.Position, mouse.Pressed, mouse.IsCanceled(), now);
++            return;
++        }
++        AndroidPoint? point = ToGamePoint(mouse.Position);
++        if (mouse.ButtonIndex == MouseButton.Right)
++        {
++            if (_rightReleaseAt != null) return;
++            if (mouse.Pressed && point is { } inside && ServiceSilentInputClear())
++            {
++                _mouseRight = true;
++                SendPointerButton(1, true, inside);
++            }
++            if (!mouse.Pressed && _mouseRight)
++            {
++                _mouseRight = false;
++                if (point is { } end && !mouse.IsCanceled()) SendPointerButton(1, false, end);
++                else TryClearButtons(2);
++            }
++        }
++        else if (mouse.Pressed && point != null)
++        {
++            int steps = Math.Max(1, (int)Math.Round(mouse.Factor));
++            if (mouse.ButtonIndex == MouseButton.WheelUp) _waits!.MouseWheel(120 * steps);
++            if (mouse.ButtonIndex == MouseButton.WheelDown) _waits!.MouseWheel(-120 * steps);
++        }
++    }
++
++    private void RouteKey(int key, bool down)
++    {
++        if (key == 0x1b)
++        {
++            if (down) OpenExitConfirmation();
++            return;
++        }
++        if (down && !ServiceSilentInputClear()) return;
++        bool changed = down ? _heldKeys.Add(key) : _heldKeys.Remove(key);
++        if (changed && (key != ControlKey || !_skipHeld)) _waits!.Key(key, down);
++    }
++
++    private void SendPointerMove(AndroidPoint point)
++    {
++        _lastPointer = point;
++        _waits?.PointerMoved(point.X, point.Y);
++    }
++
++    private void SendPointerButton(int button, bool down, AndroidPoint point)
++    {
++        _lastPointer = point;
++        _waits?.MouseButton(button, down, point.X, point.Y);
++    }
++
++    private void RightClick()
++    {
++        if (_mouseRight || _rightReleaseAt != null || !ServiceSilentInputClear()) return;
++        SendPointerButton(1, true, _lastPointer);
++        _rightReleaseAt = Time.GetTicksMsec() + AndroidInputRouter.MinimumHoldMs;
++    }
++
++    private void ToggleSkip()
++    {
++        if (!ServiceSilentInputClear()) return;
++        _skipHeld = !_skipHeld;
++        if (!_heldKeys.Contains(ControlKey)) _waits?.Key(ControlKey, _skipHeld);
++    }
++
++    private void ServiceInput()
++    {
++        if (!ServiceSilentInputClear()) return;
++        ulong now = Time.GetTicksMsec();
++        _touch?.Tick(now);
++        if (_rightReleaseAt is { } release && release <= now)
++        {
++            _rightReleaseAt = null;
++            SendPointerButton(1, false, _lastPointer);
++        }
++        UpdateOverlayToggles();
++    }
++
++    private void TryClearButtons(int mask)
++    {
++        _buttonsToClear |= mask;
++        ServiceSilentInputClear();
++    }
++
++    private void ClearInputSilently()
++    {
++        _keysToClear.UnionWith(_heldKeys);
++        if (_skipHeld) _keysToClear.Add(ControlKey);
++        ResetInputState();
++        TryClearButtons(3);
++    }
++
++    private bool ServiceSilentInputClear()
++    {
++        if (_waits == null || _vm == null || (_buttonsToClear == 0 && _keysToClear.Count == 0)) return true;
++        var vm = _vm;
++        // Apply the held-state changes on the VM thread without going through RouteMouseButton,
++        // whose release can activate a click under CLICKONUP.
++        bool cleared = _waits.TryInvoke(() =>
++        {
++            if (_buttonsToClear != 0) vm.UpdateMouseButtonState(_buttonsToClear, false);
++            if ((_buttonsToClear & 1) != 0) vm.UpdatePhysicalMouseButtonState(0, false);
++            if ((_buttonsToClear & 2) != 0) vm.UpdatePhysicalMouseButtonState(1, false);
++            foreach (int key in _keysToClear) vm.UpdateKeyboardVirtualKeyState(key, false);
++            return true;
++        }, 8, out _);
++        if (!cleared) return false;
++        _buttonsToClear = 0;
++        _keysToClear.Clear();
++        return true;
++    }
++
++    private void ResetInputState()
++    {
++        _touch?.Reset();
++        _overlayTouches.Clear();
++        _heldKeys.Clear();
++        _skipHeld = false;
++        _mouseRight = false;
++        _rightReleaseAt = null;
++    }
++}
+diff --git a/android/godot/AndroidLibraryOverlay.cs b/android/godot/AndroidLibraryOverlay.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..799fc2a42440ad8b127402dbbc3d90d019641e10
+--- /dev/null
++++ b/android/godot/AndroidLibraryOverlay.cs
+@@ -0,0 +1,274 @@
++using Godot;
++using Ome.Android.Hosting;
++
++public partial class AndroidLibraryOverlay : PanelContainer
++{
++    private AndroidGameLibrary _library = null!;
++    private AndroidSafImport _saf = null!;
++    private ItemList _games = null!;
++    private Label _status = null!;
++    private ProgressBar _progress = null!;
++    private Button _open = null!;
++    private Button _remove = null!;
++    private Button _rescan = null!;
++    private Button _import = null!;
++    private Button _export = null!;
++    private Button _pickArchive = null!;
++    private Button _restore = null!;
++    private Button _cancel = null!;
++    private Button _close = null!;
++    private Button _textMode = null!;
++    private IReadOnlyList<AndroidLibraryGame> _entries = [];
++    private Task<AndroidLibrarySnapshot>? _scan;
++    private string? _targetToRemove;
++    private string _diagnostic = "";
++    private string? _runningRoot;
++    private string? _runningGame;
++    private Func<(string Directory, string GameId)>? _takeSaveCheckpoint;
++    private Action<string, string>? _restoreArchive;
++    private Label _storage = null!;
++    private int _buttonHeight;
++
++    public event Action? CloseRequested;
++    public event Action<AndroidLibraryGame>? OpenRequested;
++
++    public void SetSession(string? runningRoot, string? runningGame,
++                           Func<(string Directory, string GameId)>? checkpoint, Action<string, string> restore)
++    {
++        (_runningRoot, _runningGame, _takeSaveCheckpoint, _restoreArchive) =
++            (runningRoot, runningGame, checkpoint, restore);
++        UpdateControls();
++    }
++
++    public void Initialize(AndroidGameLibrary library, AndroidSafImport saf, int fontSize, int buttonHeight)
++    {
++        (_library, _saf) = (library, saf);
++        _buttonHeight = buttonHeight;
++        ProcessMode = ProcessModeEnum.Always;
++        var layout = new VBoxContainer();
++        var style = new StyleBoxFlat
++        {
++            BgColor = new Color("#151d29"),
++            ContentMarginLeft = fontSize, ContentMarginRight = fontSize,
++            ContentMarginTop = fontSize / 2, ContentMarginBottom = fontSize / 2,
++        };
++        AddThemeStyleboxOverride("panel", style);
++        Theme = new Theme { DefaultFont = ShellAssets.Font, DefaultFontSize = fontSize };
++        Theme.SetConstant("h_separation", "HFlowContainer", fontSize / 2);
++        Theme.SetConstant("v_separation", "HFlowContainer", fontSize / 3);
++        AddChild(layout);
++        layout.AddThemeConstantOverride("separation", fontSize / 3);
++        layout.AddChild(new Label { Text = "游戏库" });
++        _storage = new Label();
++        layout.AddChild(_storage);
++        _games = new ItemList { SizeFlagsVertical = SizeFlags.ExpandFill };
++        _games.ItemSelected += _ => { _targetToRemove = null; UpdateControls(); };
++        layout.AddChild(_games);
++        var gameActions = new HFlowContainer();
++        layout.AddChild(gameActions);
++        _open = AddButton(gameActions, "启动所选游戏", OpenSelection);
++        _import = AddButton(gameActions, "导入游戏目录", ImportGame);
++        _rescan = AddButton(gameActions, "重扫", Rescan);
++        _remove = AddButton(gameActions, "移除安装", RemoveSelection);
++        _textMode = AddButton(gameActions, "汉化解码：自动", ToggleTextMode);
++        var fileActions = new HFlowContainer();
++        layout.AddChild(fileActions);
++        _export = AddButton(fileActions, "导出存档", Export);
++        _pickArchive = AddButton(fileActions, "导入存档 ZIP", () =>
++        {
++            _diagnostic = "";
++            _saf.ImportArchive();
++        });
++        _restore = AddButton(fileActions, "确认恢复", Restore);
++        _cancel = AddButton(fileActions, "取消操作", _saf.Cancel);
++        _close = AddButton(fileActions, "关闭", () => CloseRequested?.Invoke());
++        _status = new Label { AutowrapMode = TextServer.AutowrapMode.WordSmart };
++        layout.AddChild(_status);
++        _progress = new ProgressBar { ShowPercentage = true };
++        layout.AddChild(_progress);
++        _saf.Changed += UpdateControls;
++        UpdateControls();
++    }
++
++    public void Rescan()
++    {
++        if (_scan != null || _saf.IsBusy) return;
++        _targetToRemove = null;
++        _diagnostic = "";
++        long free = _saf.AvailableStorageBytes;
++        _storage.Text = free < 0 ? "无法读取可用空间" : $"可用空间 {free / (1024.0 * 1024 * 1024):N1} GiB";
++        _scan = Task.Run(() => _library.Rescan());
++        UpdateControls();
++    }
++
++    public override void _Process(double delta)
++    {
++        _saf?.Poll();
++        if (_scan is not { IsCompleted: true } task) return;
++        _scan = null;
++        try
++        {
++            AndroidLibrarySnapshot snapshot = task.GetAwaiter().GetResult();
++            _entries = snapshot.Games;
++            _games.Clear();
++            foreach (var game in _entries)
++            {
++                bool current = _runningRoot == null ? snapshot.Active?.Id == game.Id : _runningRoot == game.Root;
++                string selected = current ? " • 当前" : "";
++                // Name the folder when several installs hold one game (an original and a translated copy, say).
++                string folder = _entries.Count(other => other.Id == game.Id) > 1
++                    ? $" • {Path.GetFileName(game.Root)}" : "";
++                string location = game.Managed ? "" : " • 已发现";
++                int index = _games.AddItem($"{game.Title} ({game.Id}){selected}{location}{folder}");
++                if (selected.Length != 0) _games.Select(index);
++            }
++            // Unsupported installs follow the games, so their indexes never name a game.
++            foreach (var game in snapshot.Unsupported)
++            {
++                int index = _games.AddItem($"{game.Title} ({game.CatalogRevision}) • 引擎未登记 • "
++                                           + Path.GetFileName(game.Root));
++                _games.SetItemDisabled(index, true);
++                _games.SetItemTooltip(index, game.Reason);
++                GD.Print($"[android-saf] {game.Root}: {game.Reason}");
++            }
++            _diagnostic = snapshot.Unsupported.Count > 0 ? snapshot.Unsupported[0].Reason
++                : snapshot.Warnings.Count > 0 ? snapshot.Warnings[0] : "";
++            GD.Print($"[android-saf] Library scan found {_entries.Count} game(s). {_storage.Text}");
++        }
++        catch (Exception error) { _diagnostic = error.Message; }
++        UpdateControls();
++    }
++
++    public override void _ExitTree()
++    {
++        if (_saf != null) _saf.Changed -= UpdateControls;
++    }
++
++    private void OpenSelection()
++    {
++        if (SelectedGame() is not { } game) return;
++        try
++        {
++            var selected = _library.Select(game);
++            OpenRequested?.Invoke(selected);
++        }
++        catch (Exception error)
++        {
++            _diagnostic = error.Message;
++            UpdateControls();
++        }
++    }
++
++    private void ImportGame()
++    {
++        _targetToRemove = null;
++        _diagnostic = "";
++        _saf.OpenGameDirectory();
++    }
++
++    private void RemoveSelection()
++    {
++        if (SelectedGame() is not { Managed: true } game) return;
++        if (_targetToRemove != game.Id)
++        {
++            _targetToRemove = game.Id;
++            UpdateControls();
++            return;
++        }
++        try
++        {
++            if (_runningRoot == game.Root)
++                throw new InvalidOperationException("请先退出该游戏再移除安装。");
++            string? warning = _library.Remove(game.Id);
++            Rescan();
++            if (warning != null) _diagnostic = warning;
++        }
++        catch (Exception error) { _diagnostic = error.Message; }
++        _targetToRemove = null;
++        UpdateControls();
++    }
++
++    private void ToggleTextMode()
++    {
++        if (SelectedGame() is not { } game) return;
++        try
++        {
++            _library.SetOriginalText(game.Id, !_library.UsesOriginalText(game.Id));
++            _diagnostic = "文字显示设置在下次启动该游戏时生效。";
++        }
++        catch (Exception error) { _diagnostic = error.Message; }
++        UpdateControls();
++    }
++
++    private void Export()
++    {
++        if (_takeSaveCheckpoint == null) return;
++        _diagnostic = "";
++        try
++        {
++            var checkpoint = _takeSaveCheckpoint();
++            _saf.ExportArchive(checkpoint.Directory, checkpoint.GameId);
++        }
++        catch (Exception error)
++        {
++            _diagnostic = error.Message;
++            UpdateControls();
++        }
++    }
++
++    private void Restore()
++    {
++        if (_saf.ValidatedArchive is not { } archive || archive.GameId != _runningGame) return;
++        try
++        {
++            _restoreArchive?.Invoke(archive.Path, archive.GameId);
++            _saf.DiscardValidatedArchive();
++        }
++        catch (Exception error)
++        {
++            _diagnostic = error.Message;
++            UpdateControls();
++        }
++    }
++
++    private AndroidLibraryGame? SelectedGame()
++    {
++        int[] indexes = _games.GetSelectedItems();
++        return indexes.Length == 1 && indexes[0] < _entries.Count ? _entries[indexes[0]] : null;
++    }
++
++    private void UpdateControls()
++    {
++        bool scanning = _scan != null;
++        bool busy = _saf.IsBusy || scanning;
++        AndroidSafStatus status = _saf.Status;
++        AndroidLibraryGame? game = SelectedGame();
++        _open.Disabled = busy || game == null;
++        _textMode.Disabled = busy || game == null;
++        _textMode.Text = game != null && _library.UsesOriginalText(game.Id) ? "汉化解码：关闭" : "汉化解码：自动";
++        _remove.Disabled = busy || game is not { Managed: true };
++        _remove.Text = _targetToRemove == null ? "移除安装" : "确认移除";
++        _rescan.Disabled = _import.Disabled = busy;
++        _export.Disabled = busy || _takeSaveCheckpoint == null;
++        _pickArchive.Disabled = busy || _runningGame == null;
++        _restore.Disabled = busy;
++        _restore.Visible = _saf.ValidatedArchive is { } archive && archive.GameId == _runningGame;
++        _cancel.Disabled = !_saf.IsBusy || status.State == AndroidSafState.Cancelling;
++        _close.Disabled = _saf.IsBusy;
++        _progress.Visible = status.State == AndroidSafState.Copying && status.TotalBytes > 0;
++        _progress.Value = status.TotalBytes > 0 ? 100.0 * status.Bytes / status.TotalBytes : 0;
++        string bytes = status.State == AndroidSafState.Copying && status.Bytes >= 0
++            ? $"  {status.Bytes / (1024.0 * 1024):N1} MiB" : "";
++        string message = _saf.ValidatedArchive is { } backup && backup.GameId != _runningGame
++            ? $"此备份属于 {backup.GameId}。请在对应游戏中恢复。" : status.Message + bytes;
++        _status.Text = scanning ? "正在扫描游戏目录。" : string.IsNullOrEmpty(_diagnostic) ? message : _diagnostic;
++    }
++
++    private Button AddButton(Container parent, string text, Action action)
++    {
++        var button = new Button { Text = text, CustomMinimumSize = new Vector2(_buttonHeight, _buttonHeight) };
++        button.Pressed += action;
++        parent.AddChild(button);
++        return button;
++    }
++}
+diff --git a/android/godot/AndroidLifecycle.cs b/android/godot/AndroidLifecycle.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..99aa0de92a39d86684f31efea6c1239939070034
+--- /dev/null
++++ b/android/godot/AndroidLifecycle.cs
+@@ -0,0 +1,87 @@
++using Godot;
++using Ome.Engine.Persistence;
++
++public partial class AndroidMain
++{
++    private double _runningSpeed = 1;
++
++    public override void _Notification(int what)
++    {
++        if (!_ready || _exiting) return;
++        switch ((long)what)
++        {
++            case NotificationApplicationPaused:
++                SetAndroidPaused(true);
++                break;
++            case NotificationApplicationResumed:
++                SetAndroidPaused(false);
++                break;
++            case NotificationWMGoBackRequest:
++            case NotificationWMCloseRequest:
++                if (!_paused)
++                {
++                    if (SafLibraryVisible)
++                    {
++                        if (_safImport?.IsBusy != true) CloseSafLibrary();
++                    }
++                    else if (_dialog != null) _cancelDialog?.Invoke();
++                    else OpenExitConfirmation();
++                }
++                break;
++        }
++    }
++
++    private void SetAndroidPaused(bool paused)
++    {
++        if (_paused == paused) return;
++        _paused = paused;
++        if (paused)
++        {
++            _runningSpeed = _clock.Speed;
++            _clock.Speed = 0;
++            _waits?.SetFrontendModalHold(true);
++            ClearInputSilently();
++            _waits?.ApplicationActivated(false);
++            CheckpointBeforePause();
++            PauseAudioPlayers(true);
++            GetTree().Paused = true;
++        }
++        else
++        {
++            ServiceSilentInputClear();
++            _clock.Speed = _runningSpeed;
++            _waits?.ApplicationActivated(true);
++            _waits?.SetFrontendModalHold(SafLibraryVisible || _dialog != null);
++            GetTree().Paused = false;
++            PauseAudioPlayers(false);
++        }
++    }
++
++    private void CheckpointBeforePause()
++    {
++        if (_waits is not { } waits || _saves is not { } saves || _androidSaveStore is not { } store) return;
++        try
++        {
++            bool reachedBoundary = waits.TryInvoke(() =>
++            {
++                try
++                {
++                    saves.Profile.Save(store, NativeSystemTime.FromLocalDateTime(DateTime.Now),
++                        saves.AccumulatedPlaySeconds);
++                }
++                finally
++                {
++                    store.Checkpoint();
++                }
++                return true;
++            }, 750, out _);
++            if (!reachedBoundary)
++                GD.PushWarning("[android-save] Background checkpoint deferred: the VM did not reach a save boundary.");
++        }
++        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException
++                                      or ArgumentOutOfRangeException or OverflowException)
++        {
++            GD.PushWarning($"[android-save] Background checkpoint failed: {error.Message}");
++        }
++    }
++}
+diff --git a/android/godot/AndroidMain.Language.cs b/android/godot/AndroidMain.Language.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..406f1f04eeb7f914c3238af2093342ab2fd0aae8
+--- /dev/null
++++ b/android/godot/AndroidMain.Language.cs
+@@ -0,0 +1,111 @@
++using Godot;
++using Ome.Android.Hosting;
++using Ome.Engine.Hosting;
++using Ome.Engine.Localization;
++using Ome.Engine.Model;
++using Ome.Engine.Natives;
++using Ome.Engine.Sys4;
++using Ome.Mods.Localization;
++
++/// <summary>
++/// The game text's language on Android. Two sources, which can be combined:
++/// <list type="bullet">
++/// <item>the engine's text catalogs: the linked mods' text and a folder <c>ome-text/</c> beside the game, laid out
++/// as <c>--text-root</c> takes it (<c>ome-text/&lt;tag&gt;/*.toml</c>);</item>
++/// <item>an in-place Chinese translation, whose patched scripts hold GBK (<see cref="AndroidChineseText"/>).</item>
++/// </list>
++/// Both only change what is drawn; scripts, History and saves keep the game's own bytes.
++/// </summary>
++public partial class AndroidMain
++{
++    private const string TextFolderName = "ome-text";
++
++    private sealed record AndroidTextSetup(LanguageLaunch? Catalogs, string? Language, string? TranslatedScript,
++                                           bool Chinese)
++    {
++        public bool PrefersChineseFont => Chinese || Language?.StartsWith("zh", StringComparison.Ordinal) == true;
++    }
++
++    private AndroidTextSetup PrepareTextLanguage(AndroidGameInstall install, AndroidLaunchConfig config,
++        string gameId, Sys4AssetCatalog catalog, IAssetStore assets, IReadOnlyList<string> looseRoots,
++        Sys4AssetCatalog baseCatalog, IAssetStore baseStore, OpcodeTable table)
++    {
++        LanguageLaunch? catalogs = null;
++        string? language = null;
++        var sources = new List<TextSource>();
++        if (_modLayer?.TextSource is { } packaged) sources.Add(packaged);
++        try
++        {
++            if (Directory.EnumerateDirectories(install.Root)
++                    .FirstOrDefault(path => Path.GetFileName(path).Equals(TextFolderName, StringComparison.OrdinalIgnoreCase))
++                is { } folder) sources.Add(new TextSource(folder));
++        }
++        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
++        {
++            GD.PushWarning($"[text] {TextFolderName}: {error.Message}");
++        }
++        if (sources.Count > 0)
++        {
++            catalogs = new LanguageLaunch(sources,
++                TextSiteBinder.For(LanguageLaunch.BaseFingerprints(baseCatalog, baseStore), _modLayer), null,
++                new ScriptMessageIndex(table, OmeRuntimeMetadata.LoadOpcodeContracts()));
++            language = config.Language ?? catalogs.Languages().Select(entry => entry.Tag).FirstOrDefault();
++        }
++
++        string? translated = null;
++        bool chinese = config.ChineseText == AndroidLaunchConfig.ChineseOn;
++        if (!chinese && config.ChineseText != AndroidLaunchConfig.ChineseOff
++            && _safLibrary?.UsesOriginalText(gameId) != true)
++        {
++            ulong started = Time.GetTicksMsec();
++            translated = AndroidChineseText.FindTranslatedScript(catalog, assets, table, looseRoots);
++            chinese = translated != null;
++            GD.Print(translated == null
++                ? $"[text] No GBK-translated script found ({Time.GetTicksMsec() - started} ms)."
++                : $"[text] {translated} holds GBK Chinese ({Time.GetTicksMsec() - started} ms); " +
++                  "script text is drawn as Chinese.");
++        }
++        return new AndroidTextSetup(catalogs, language, translated, chinese);
++    }
++
++    /// <summary>Gives the VM the presenter. Call before the engine thread starts.</summary>
++    private void ApplyTextLanguage(AndroidTextSetup setup, Graphics graphics, LanguageAssetStore? languageAssets)
++    {
++        if (_vm == null || _text == null) return;
++        TextPresenter? presenter = null;
++        IReadOnlyList<string> lookup = [];
++        if (setup.Catalogs != null)
++        {
++            _vm.RecordsStringStores = setup.Catalogs.DefinesLanguage;
++            if (setup.Language != null)
++            {
++                try
++                {
++                    var report = new TextLoadReport();
++                    LanguageSelection selection = setup.Catalogs.Load(setup.Language, report);
++                    foreach (string line in report.Lines()) GD.Print($"[text] {line}");
++                    (presenter, lookup) = (selection.Presenter, selection.Lookup);
++                }
++                catch (Exception error) when (error is TextCatalogException or IOException
++                                               or UnauthorizedAccessException or ArgumentException)
++                {
++                    GD.PushWarning($"[text] {setup.Language} did not load: {error.Message}");
++                }
++            }
++        }
++        if (setup.Chinese)
++        {
++            TextLanguage chinese = presenter?.Language
++                ?? new TextLanguage(AndroidChineseText.LanguageTag, []) { LineBreak = LineBreakMode.Anywhere };
++            presenter = new TextPresenter(chinese, [new AndroidGbkTextFilter()], messages: presenter?.Messages);
++        }
++        if (lookup.Count > 0) languageAssets?.Select(lookup);
++        if (presenter == null) return;
++        _text.UsePresentedFonts(presenter.Language);
++        graphics.UseDrawingFonts(presenter.Language);
++        _text.PresentsText = true;
++        _text.Presenter = presenter;
++        GD.Print($"[text] language={presenter.Language.Tag} catalogs={presenter.Language.Chain.Count} " +
++                 $"gbk={setup.Chinese}");
++    }
++}
+diff --git a/android/godot/AndroidMain.LibraryHooks.cs b/android/godot/AndroidMain.LibraryHooks.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4c1b24ea4264179c3135b393a1b54f32705b1199
+--- /dev/null
++++ b/android/godot/AndroidMain.LibraryHooks.cs
+@@ -0,0 +1,179 @@
++using Godot;
++using Ome.Android.Hosting;
++using Ome.Engine.Hosting;
++using Ome.Engine.Persistence;
++
++public partial class AndroidMain
++{
++    private AndroidGameLibrary? _safLibrary;
++    private AndroidSafImport? _safImport;
++    private AndroidLibraryOverlay? _safOverlay;
++    private string? _safSelectedRoot;
++    private string? _safRunningRoot;
++    private string? _safRunningGame;
++    private bool _safRestartAfterRestore;
++
++    private bool SafLibraryVisible => _safOverlay?.Visible == true;
++
++    private void InitializeSafLibrary(string? external, string workingDirectory)
++    {
++        if (_safLibrary != null || !OS.HasFeature("android")) return;
++        if (!Godot.Engine.HasSingleton("OmeSaf"))
++        {
++            GD.PushWarning("[android-saf] OmeSaf singleton is unavailable.");
++            return;
++        }
++        try
++        {
++            var plugin = Godot.Engine.GetSingleton("OmeSaf");
++            external ??= plugin.Call("getExternalFilesDirectory").AsString();
++            if (!Path.IsPathFullyQualified(external)) throw new IOException("SAF external storage is unavailable.");
++            var library = new AndroidGameLibrary(external, discoverRoots: () =>
++                AndroidGameLaunch.CandidateRoots([], new AndroidLaunchConfig(), external, workingDirectory));
++            foreach (string warning in library.RemoveAbandonedWork()) GD.PushWarning($"[android-saf] {warning}");
++            var controller = new AndroidSafImport(plugin, library);
++            _safLibrary = library;
++            _safImport = controller;
++            controller.GameCommitted += UseSafGame;
++            GD.Print("[android-saf] OmeSaf singleton ready.");
++        }
++        catch (Exception error) { GD.PushWarning($"[android-saf] {error.Message}"); }
++    }
++
++    // Invoked on the launch worker. Explicit command-line and launch-config overrides retain startup precedence.
++    private static IReadOnlyList<string> ResolveSafRoots(AndroidGameLibrary? library, string? chosenRoot,
++        IReadOnlyList<string> roots, string[] arguments, AndroidLaunchConfig config, CancellationToken cancellation)
++    {
++        if (chosenRoot != null) return [chosenRoot];
++        if (library == null || config.GameRoot != null || arguments.Contains("--game-root")
++            || arguments.Contains("--game") || arguments.Contains("--probe")) return roots;
++        try
++        {
++            var active = library.Rescan(cancellation).Active;
++            if (active != null) return [active.Root, .. roots.Where(root => root != active.Root)];
++        }
++        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
++        {
++            // Startup retains the existing direct launch roots even if the library index is unavailable.
++        }
++        return roots;
++    }
++
++    private void ShowSafLibrary()
++    {
++        if (_safLibrary == null || _safImport == null || SafLibraryVisible || _scan != null || _dialog != null) return;
++        if (_safOverlay == null)
++        {
++            var panel = new AndroidLibraryOverlay { ZIndex = 40 };
++            AddChild(panel);
++            panel.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
++            panel.Initialize(_safLibrary, _safImport, InterfacePixels(18), InterfacePixels(44));
++            panel.CloseRequested += CloseSafLibrary;
++            panel.OpenRequested += UseSafGame;
++            _safOverlay = panel;
++        }
++        _safOverlay.SetSession(_safRunningRoot, _androidSaveStore != null ? _safRunningGame : null,
++            _androidSaveStore != null ? TakeSafCheckpoint : null, RestoreSafArchive);
++        ClearInputSilently();
++        _waits?.SetFrontendModalHold(true);
++        _safOverlay.Show();
++        _safOverlay.Rescan();
++        RefreshGuiTouch();
++    }
++
++    private void CloseSafLibrary()
++    {
++        if (!SafLibraryVisible) return;
++        _safImport?.DiscardValidatedArchive();
++        _safOverlay!.Hide();
++        _waits?.SetFrontendModalHold(_paused || _dialog != null);
++        RefreshGuiTouch();
++    }
++
++    private void UseSafGame(AndroidLibraryGame game)
++    {
++        _safSelectedRoot = game.Root;
++        CloseSafLibrary();
++        BeginScan();
++    }
++
++    private void AddSafLibraryButton(Container layout)
++    {
++        if (_safLibrary == null) return;
++        var button = new Button { Text = "游戏库", CustomMinimumSize = new Vector2(0, InterfacePixels(52)) };
++        button.AddThemeFontOverride("font", ShellAssets.Font);
++        button.Pressed += ShowSafLibrary;
++        layout.AddChild(button);
++    }
++
++    private void SetSafSession(string root, string gameId)
++        => (_safRunningRoot, _safRunningGame) = (root, gameId);
++
++    private (string Directory, string GameId) TakeSafCheckpoint()
++    {
++        if (_waits is not { } waits || _saves is not { } saves || _androidSaveStore is not { } store
++            || _safRunningGame is not { } gameId)
++            throw new InvalidOperationException("当前游戏没有可导出的存档。");
++
++        if (!waits.TryInvoke(() =>
++            {
++                saves.Profile.Save(store, NativeSystemTime.FromLocalDateTime(DateTime.Now), saves.AccumulatedPlaySeconds);
++                return store.CaptureCheckpoint();
++            }, 1500, out string? checkpoint) || checkpoint == null)
++            throw new IOException("没有生成新的存档快照，请回到游戏后重试。");
++        return (checkpoint, gameId);
++    }
++
++    private void RestoreSafArchive(string archive, string gameId)
++    {
++        if (_paused || _runLock == null || _waits is not { } waits
++            || _androidSaveStore is not { } store || _safRunningRoot is not { } gameRoot || gameId != _safRunningGame)
++            throw new InvalidOperationException("请在备份所属游戏中恢复存档。");
++        try
++        {
++            if (!waits.TryInvoke(() =>
++                {
++                    try
++                    {
++                        store.RestoreArchive(archive, gameId);
++                        _vm?.RequestStop();
++                        return true;
++                    }
++                    catch
++                    {
++                        if (store.HasPendingArchiveRestore) _vm?.RequestStop();
++                        throw;
++                    }
++                }, 1500, out _))
++                throw new IOException("游戏未到达存档安全点，请重试。");
++            _safRestartAfterRestore = true;
++        }
++        catch
++        {
++            // Recovery replays any published transaction under the lock before the next VM reads its saves.
++            _safRestartAfterRestore = store.HasPendingArchiveRestore;
++            throw;
++        }
++        finally
++        {
++            if (_safRestartAfterRestore)
++            {
++                _safSelectedRoot = gameRoot;
++                Callable.From(RestartAfterSafRestore).CallDeferred();
++            }
++        }
++    }
++
++    private void RestartAfterSafRestore()
++    {
++        CloseSafLibrary();
++        BeginScan();
++    }
++
++    private void DisposeSafLibrary()
++    {
++        if (_safImport == null) return;
++        _safImport.GameCommitted -= UseSafGame;
++        _safImport.Dispose();
++    }
++}
+diff --git a/android/godot/AndroidMain.cs b/android/godot/AndroidMain.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5c362d8efcce80b9a6256653e4ff6a08cbdf9033
+--- /dev/null
++++ b/android/godot/AndroidMain.cs
+@@ -0,0 +1,259 @@
++using Godot;
++using Ome.Engine.Hosting;
++using System.Text.Json;
++
++public partial class AndroidMain : Control
++{
++    private const string LaunchConfig = "user://android-launch.json";
++    private readonly CancellationTokenSource _closing = new();
++    private readonly List<string> _scanResults = [];
++    private Control? _startupPage;
++    private string? _installDestination;
++    private Task<AndroidGameInstall?>? _scan;
++    private volatile AndroidLaunchConfig _config = new();
++    private bool _packageChecked;
++    private bool _ready;
++    private bool _paused;
++    private bool _exiting;
++
++    public override void _Ready()
++    {
++        GetTree().QuitOnGoBack = false;
++        GetTree().Root.GuiEmbedSubwindows = true;
++        Resized += LayoutGame;
++        _ready = true;
++        BeginScan();
++    }
++
++    private void BeginScan()
++    {
++        if (_scan != null || _exiting) return;
++        StopSession();
++        _scanResults.Clear();
++        ShowStartupPage("Looking for game files…");
++        string[] args = OS.GetCmdlineUserArgs();
++
++        try
++        {
++            if (!_packageChecked)
++            {
++                bool smokeOnly = args.Contains("--package-smoke");
++                CheckAndroidPackage(smokeOnly);
++                _packageChecked = true;
++                if (smokeOnly)
++                {
++                    Finish(0);
++                    return;
++                }
++            }
++            string workingDirectory = ProjectSettings.GlobalizePath("user://");
++            string? external = OS.HasFeature("android") ? ExternalFilesDirectory() : null;
++            string configPath = ResolveLaunchConfigPath(args, ProjectSettings.GlobalizePath(LaunchConfig));
++            AndroidLaunchConfig initialConfig = ReadConfig(configPath);
++            _config = initialConfig;
++            if (!initialConfig.TynHost) InitializeSafLibrary(external, workingDirectory);
++            _installDestination = external == null ? null : Path.Combine(external, "games");
++            CancellationToken cancellation = _closing.Token;
++            var library = _safLibrary;
++            string? chosenRoot = _safSelectedRoot;
++            _safSelectedRoot = null;
++            _scan = Task.Run(() =>
++            {
++                AndroidLaunchConfig config = ReadConfig(configPath);
++                _config = config;
++                var roots = AndroidGameLaunch.CandidateRoots(args, config, external, workingDirectory);
++                roots = ResolveSafRoots(library, chosenRoot, roots, args, config, cancellation);
++                return AndroidGameLaunch.FindInstall(args, config, roots,
++                    (path, status) => _scanResults.Add($"{path}\n  {status}"), cancellation);
++            }, cancellation);
++        }
++        catch (Exception error)
++        {
++            StartupFailed(error);
++        }
++    }
++
++    private void PollScan()
++    {
++        if (_scan is not { IsCompleted: true } completed) return;
++        _scan = null;
++        try
++        {
++            AndroidGameInstall install = completed.GetAwaiter().GetResult()
++                ?? throw new DirectoryNotFoundException("No readable game installation was found.");
++            StartSession(install, _config);
++            CloseStartupPage();
++            RefreshGuiTouch();
++        }
++        catch (Exception error)
++        {
++            StartupFailed(error);
++        }
++    }
++
++    private static string ResolveLaunchConfigPath(string[] args, string fallback)
++    {
++        string? dataRoot = ArgumentValue(args, "--data-root");
++        if (!string.IsNullOrWhiteSpace(dataRoot))
++        {
++            string hostConfig = Path.Combine(dataRoot, "tyn-launch.json");
++            if (System.IO.File.Exists(hostConfig)) return hostConfig;
++        }
++        return fallback;
++    }
++
++    private static AndroidLaunchConfig ReadConfig(string path)
++    {
++        try { return AndroidLaunchConfig.Parse(System.IO.File.ReadAllText(path)); }
++        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
++        {
++            return new AndroidLaunchConfig();
++        }
++        catch (Exception error) when (error is JsonException or IOException or UnauthorizedAccessException)
++        {
++            throw new InvalidDataException($"{LaunchConfig}: {error.Message} Edit or remove this file and retry.", error);
++        }
++    }
++
++    private string? ExternalFilesDirectory()
++    {
++        try
++        {
++            var runtime = Godot.Engine.GetSingleton("AndroidRuntime")
++                ?? throw new InvalidOperationException("Godot AndroidRuntime is unavailable.");
++            using var context = CallJava(runtime, "getApplicationContext").AsGodotObject() as JavaObject
++                ?? throw new InvalidOperationException("Android application context is unavailable.");
++            // Godot 4.7's Java bridge expects a String argument. Android resolves the empty type to the files root.
++            using var directory = CallJava(context, "getExternalFilesDir", "").AsGodotObject() as JavaObject
++                ?? throw new IOException("Android external storage is unavailable.");
++            string path = CallJava(directory, "getAbsolutePath").AsString();
++            if (Path.IsPathFullyQualified(path)) return path;
++            throw new IOException("Android returned no absolute external files directory.");
++        }
++        catch (Exception error)
++        {
++            _scanResults.Add($"App-specific external storage\n  {error.Message}");
++            return null;
++        }
++    }
++
++    private static Variant CallJava(GodotObject target, StringName method, params Variant[] args)
++    {
++        Variant value = target.Call(method, args);
++        using JavaObject? exception = JavaClassWrapper.GetException();
++        if (exception != null)
++            throw new IOException($"Android {method} failed: {exception.Call("toString").AsString()}");
++        return value;
++    }
++
++    private void StartupFailed(Exception error)
++    {
++        GD.PushError($"[android-startup] {error}\n{string.Join("\n", _scanResults)}");
++        StopSession();
++        if (OS.GetCmdlineUserArgs().Contains("--package-smoke"))
++        {
++            Finish(1);
++            return;
++        }
++        if (_config.TynHost)
++        {
++            string checkedRoots = _scanResults.Count == 0 ? "" : "\n\nChecked locations\n" + string.Join("\n\n", _scanResults);
++            ShowStartupPage($"{error.Message}{checkedRoots}", canRetry: false, canClose: true);
++            return;
++        }
++        string destination = _installDestination ?? "the app-specific external files directory under games";
++        string help = _packageChecked
++            ? "Copy the whole installed game folder (the one holding SYS4INI.BIN) into /sdcard/Download/OME/, "
++              + $"or, if Android denies access there, into:\n{destination}"
++            : "Reinstall the Android Debug APK to restore the packaged runtime resources.";
++        string checkedRootsFallback = _scanResults.Count == 0 ? "" : "\n\nChecked locations\n" + string.Join("\n\n", _scanResults);
++        ShowStartupPage($"{error.Message}\n\n{help}{checkedRootsFallback}", canRetry: true);
++    }
++
++    private void ShowStartupPage(string details, bool canRetry = false, bool canClose = false)
++    {
++        CloseStartupPage();
++        var background = new ColorRect { Color = new Color("#20252e"), ZIndex = 30 };
++        _startupPage = background;
++        AddChild(background);
++        background.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
++        var margin = new MarginContainer();
++        background.AddChild(margin);
++        margin.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
++        foreach (string edge in new[] { "left", "top", "right", "bottom" })
++            margin.AddThemeConstantOverride("margin_" + edge, InterfacePixels(24));
++        var layout = new VBoxContainer();
++        margin.AddChild(layout);
++        var heading = new Label { Text = canRetry ? "OpenMaidEngine could not start" : "OpenMaidEngine" };
++        heading.AddThemeFontSizeOverride("font_size", InterfacePixels(28));
++        layout.AddChild(heading);
++        var scroll = new ScrollContainer
++        {
++            SizeFlagsVertical = SizeFlags.ExpandFill,
++            HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled,
++        };
++        layout.AddChild(scroll);
++        var text = new Label
++        {
++            Text = details,
++            SizeFlagsHorizontal = SizeFlags.ExpandFill,
++            AutowrapMode = TextServer.AutowrapMode.WordSmart,
++        };
++        text.AddThemeFontOverride("font", ShellAssets.Font);
++        text.AddThemeFontSizeOverride("font_size", InterfacePixels(20));
++        scroll.AddChild(text);
++        if (canRetry)
++        {
++            var retry = new Button { Text = "Retry scan", SizeFlagsHorizontal = SizeFlags.ShrinkBegin };
++            retry.CustomMinimumSize = new Vector2(InterfacePixels(144), InterfacePixels(52));
++            retry.AddThemeFontSizeOverride("font_size", InterfacePixels(20));
++            retry.Pressed += BeginScan;
++            layout.AddChild(retry);
++            AddSafLibraryButton(layout);
++        }
++        else if (canClose)
++        {
++            var close = new Button { Text = "Close", SizeFlagsHorizontal = SizeFlags.ShrinkBegin };
++            close.CustomMinimumSize = new Vector2(InterfacePixels(144), InterfacePixels(52));
++            close.AddThemeFontSizeOverride("font_size", InterfacePixels(20));
++            close.Pressed += () => Finish(1);
++            layout.AddChild(close);
++        }
++        RefreshGuiTouch();
++    }
++
++    private void CloseStartupPage()
++    {
++        if (_startupPage == null) return;
++        _startupPage.Hide();
++        _startupPage.QueueFree();
++        _startupPage = null;
++    }
++
++    private int InterfacePixels(int pixels) => AndroidStageLayout.Pixels(pixels, Size.Y);
++
++    private void RefreshGuiTouch() => Input.EmulateMouseFromTouch = _startupPage != null || _dialog != null || SafLibraryVisible;
++
++    private void Finish(int code)
++    {
++        _exiting = true;
++        _closing.Cancel();
++        StopSession();
++        GetTree().Quit(code);
++    }
++
++    public override void _Process(double delta)
++    {
++        if (_paused || _exiting) return;
++        PollScan();
++        ServiceSession();
++    }
++
++    public override void _ExitTree()
++    {
++        DisposeSafLibrary();
++        _closing.Cancel();
++        StopSession();
++        _closing.Dispose();
++    }
++}
+diff --git a/android/godot/AndroidMain.tscn b/android/godot/AndroidMain.tscn
+new file mode 100644
+index 0000000000000000000000000000000000000000..5260425419afdca7fd2f2090ec93aac4f7bccccb
+--- /dev/null
++++ b/android/godot/AndroidMain.tscn
+@@ -0,0 +1,13 @@
++[gd_scene load_steps=2 format=3]
++
++[ext_resource type="Script" path="res://AndroidMain.cs" id="1"]
++
++[node name="AndroidMain" type="Control"]
++layout_mode = 3
++anchors_preset = 15
++anchor_right = 1.0
++anchor_bottom = 1.0
++grow_horizontal = 2
++grow_vertical = 2
++mouse_filter = 2
++script = ExtResource("1")
+diff --git a/android/godot/AndroidModLayer.cs b/android/godot/AndroidModLayer.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..739190e61347608ee53d9ff2c183db5146e8c186
+--- /dev/null
++++ b/android/godot/AndroidModLayer.cs
+@@ -0,0 +1,133 @@
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Linq;
++using Godot;
++using Ome.Engine.Model;
++using Ome.Engine.Natives;
++using Ome.Engine.Persistence;
++using Ome.Engine.Profiles;
++using Ome.Engine.Sys4;
++using Ome.Mods.Launch;
++using Ome.Mods.Linking;
++
++/// <summary>Startup linking of the profile's mods (mod loader spec §6.1, §6.5, §8, §9).</summary>
++public partial class AndroidMain
++{
++    private MountedModLayer? _modLayer;
++
++    /// <summary>
++    /// Links the profile's mods and the <c>--mod</c> packages. Returns false when the link fails (startup stops with the
++    /// report); on success <paramref name="layer"/> is the layer to mount, or null when no mods are enabled, and
++    /// <paramref name="unpackedLua"/> the unpacked mods that ship Lua, by id with their folders (for --lua-reload).
++    /// <paramref name="run"/> is the resolver's: a profile file's <c>[mods]</c> table names the packages in place of
++    /// the root's <c>mods/</c> folder (launcher spec §5.3), and its mode joins the cache key of a link that drops
++    /// failed mods (§5.4).
++    /// </summary>
++    private static bool LinkMods(IReadOnlyList<string> userArgs, string workingDirectory, SelectedGameProfile selected,
++                                 ResolvedGamePersistence persistence, ResolvedRun run, string sys4IniPath,
++                                 Sys4AssetCatalog catalog,
++                                 IAssetStore baseStore, Ome.Engine.Modding.LazyModRuntime luaRuntime,
++                                 out MountedModLayer? layer, out IReadOnlyDictionary<string, string> unpackedLua)
++    {
++        layer = null;
++        unpackedLua = new Dictionary<string, string>();
++        ModLaunchOptions options = ModLaunchOptions.Resolve(userArgs, workingDirectory);
++        ProfileMods? modsTable = run.Mods;
++        string modsDirectory = Path.Combine(persistence.ProfileRoot, ModLaunch.ModsFolder);
++        if (options.NoMods && options.ForgetMods.Count == 0)
++        {
++            GD.Print("[mods] --no-mods: base only");
++            return true;
++        }
++        if (!options.NoMods && options.ExtraPackages.Count == 0 && !ModLaunch.MayHavePackages(modsDirectory, modsTable)
++            && options.ForgetMods.Count == 0)
++        {
++            GD.Print(modsTable == null ? $"[mods] none ({modsDirectory})" : "[mods] none: profile.toml enables no mod");
++            return true;
++        }
++
++        // Launcher spec §5.9: the link base Ome.Cli's omp commands and the launcher build too.
++        // Modding from a release spec §5.3: the toolchain is the shipped base mod's; one that does not build is reported
++        // by each compile that needs it, not here.
++        ModLinkBase shared = ModLinkBase.ForGame(selected.Profile.Id, selected.Profile.EngineAbiId, sys4IniPath, catalog,
++                                                 baseStore);
++        // The Lua runtime checks each lua/ file; it is created only when a mod ships Lua (Lua scripting spec §14.2).
++        // Launcher spec §5.3: this machine's value joins every cache key, so an entry another machine wrote is not used.
++        string machineValue = MachineState.CacheValueFor(ProjectSettings.GlobalizePath("user://"), out string? machineWarning);
++        if (machineWarning != null) GD.PushWarning($"[mods] {machineWarning}");
++        ModLinkBase linkBase = shared with
++        {
++            Lua = luaRuntime,
++            MachineValue = machineValue,
++            ProfileMode = run.ProfileFile?.ModeName,
++        };
++        ModLaunchResult result = ModLaunch.Run(linkBase, persistence.ProfileRoot, persistence.DiagnosticsDirectory, options,
++                                               modsTable);
++        foreach (ModReportLine line in result.Report.Lines.Where(line => line.Class == ModReportClass.Note
++                                                                          && (line.Message.Contains("--forget-mod")
++                                                                              || line.Message.StartsWith(ModLinkCache.UnreadNote,
++                                                                                  StringComparison.Ordinal))))
++            GD.Print($"[mods] {line}");
++        if (result.Failed)
++        {
++            GD.PushError($"[mods] the mod stack did not link: {result.Report.Summary()}");
++            foreach (ModReportLine line in result.Report.Lines.Where(line => line.Stops)) GD.PushError($"[mods] {line}");
++            GD.PushError($"[mods] full report: {result.ReportPath}; --skip-failed-mods drops failing mods, "
++                         + "--no-mods starts without any");
++            return false;
++        }
++        layer = result.Layer;
++        unpackedLua = result.UnpackedLuaFolders;
++        if (layer == null)
++        {
++            GD.Print("[mods] none enabled");
++            return true;
++        }
++        GD.Print($"[mods] load order: {(result.Stack.Count == 0 ? "(none)" : string.Join(" -> ", result.Stack.Select(mod => $"{mod.Id} {mod.Version}")))}"
++                 + (result.Report.Dropped.Count > 0 ? $"; dropped {string.Join(", ", result.Report.Dropped)}" : ""));
++        GD.Print($"[mods] {(result.FromCache ? "cache hit" : "linked")} {layer.Key[..16]}: {result.Report.Summary()}; "
++                 + $"report {result.ReportPath}");
++        foreach (var (name, source) in layer.Manifest.Files)
++            GD.Print($"[mods] layer {name}: {source.Kind} from {string.Join(", ", source.Mods)} ({source.Detail})");
++        return true;
++    }
++
++    /// <summary>Wraps the numbered-save store so each save carries the stack stamp, which each load compares, and the
++    /// mods' state, whose text the scripting native gives at each save (Lua scripting spec §11).</summary>
++    private INativeDatStore StampSaves(INativeDatStore inner, ResolvedGamePersistence persistence)
++    {
++        ModSaveStamp? current = _modLayer == null ? null : ModSaveStamp.Of(_modLayer);
++        string saves = persistence.NativePaths.SaveDirectory;
++        var stamped = new SidecarNativeDatStore(inner, saves, ModSaveStamp.Suffix,
++            current?.ToToml(), (slot, text) => CheckSaveStamp(slot, text, current, persistence.DiagnosticsDirectory));
++        return new SidecarNativeDatStore(stamped, saves, Scripting.StateFileSuffix, currentSidecar: null);
++    }
++
++    /// <summary>The mod ids the stamp beside a loaded save names, for the scripting native's missing-state report.</summary>
++    private static IReadOnlyCollection<string>? StampedMods(IReadOnlyDictionary<string, string> sidecars)
++        => sidecars.TryGetValue(ModSaveStamp.Suffix, out string? text)
++            ? ModSaveStamp.TryParse(text)?.Mods.Select(mod => mod.Id).ToArray()
++            : null;
++
++    private static void CheckSaveStamp(int slot, string? text, ModSaveStamp? current, string diagnosticsDirectory)
++    {
++        ModSaveStamp? saved = text == null ? null : ModSaveStamp.TryParse(text);
++        IReadOnlyList<string> differences = text != null && saved == null
++            ? ["its mod stamp is unreadable"]
++            : ModSaveStamp.Compare(saved, current);
++        if (differences.Count == 0) return;
++        string message = $"save slot {slot} was made with a different mod stack: {string.Join("; ", differences)}";
++        GD.PushWarning($"[mods] {message}");
++        try
++        {
++            Directory.CreateDirectory(diagnosticsDirectory);
++            File.AppendAllText(Path.Combine(diagnosticsDirectory, "mod-save-stamps.txt"),
++                $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {message}\n");
++        }
++        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
++        {
++            GD.PushWarning($"[mods] could not record the stamp warning: {error.Message}");
++        }
++    }
++}
+diff --git a/android/godot/AndroidMovieAudioStream.cs b/android/godot/AndroidMovieAudioStream.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2249e3077280c88a63f697c4ca586fdb1a01f28c
+--- /dev/null
++++ b/android/godot/AndroidMovieAudioStream.cs
+@@ -0,0 +1,85 @@
++using System;
++using Godot;
++using Ome.Engine.Devices;
++
++/// <summary>
++/// The Godot stream device (<see cref="IAudioStreamDevice"/>, engine layering milestone 8): each stream is an
++/// <see cref="AudioStreamPlayer"/> over an <see cref="AudioStreamGenerator"/> on its bus. The movie native feeds it on
++/// the main thread, in its frame service, so its members touch Godot directly.
++/// </summary>
++internal sealed class AndroidMovieAudioStreamDevice(Node owner, double outputLatencySeconds) : IAudioStreamDevice
++{
++    public IAudioStream Open(int sampleRate, AudioBus bus, bool muted)
++        => new AndroidMovieAudioStream(owner, sampleRate, bus, muted, outputLatencySeconds);
++}
++
++/// <summary>One stream: a quarter second of buffer, silent at -80 dB when muted. What has been heard is the player's
++/// position plus the time since the last mix, less the output's latency.</summary>
++internal sealed class AndroidMovieAudioStream : IAudioStream
++{
++    private readonly AudioStreamPlayer _player;
++    private readonly double _outputLatencySeconds;
++    private AudioStreamGeneratorPlayback? _playback;
++    private bool _disposed;
++
++    public AndroidMovieAudioStream(Node owner, int sampleRate, AudioBus bus, bool muted, double outputLatencySeconds)
++    {
++        ArgumentNullException.ThrowIfNull(owner);
++        _outputLatencySeconds = Math.Max(0, outputLatencySeconds);
++        var generator = new AudioStreamGenerator
++        {
++            MixRate = sampleRate,
++            BufferLength = 0.25f,
++        };
++        _player = new AudioStreamPlayer
++        {
++            Stream = generator,
++            Bus = AndroidMain.AudioBusName(bus),
++            VolumeDb = muted ? -80.0f : 0.0f,
++        };
++        owner.AddChild(_player);
++    }
++
++    public void StartHeld()
++    {
++        _player.Play();
++        _player.StreamPaused = true;
++        _playback = _player.GetStreamPlayback() as AudioStreamGeneratorPlayback
++                    ?? throw new InvalidOperationException("Godot did not create the stream's generator playback");
++    }
++
++    public void Resume() => _player.StreamPaused = false;
++
++    public int FramesFree => _playback?.GetFramesAvailable() ?? 0;
++
++    public bool Push(float[] interleaved, int offsetFrames, int frames)
++    {
++        var output = new Vector2[frames];
++        for (int index = 0; index < frames; index++)
++        {
++            int source = checked((offsetFrames + index) * 2);
++            output[index] = new Vector2(interleaved[source], interleaved[source + 1]);
++        }
++        return _playback!.PushBuffer(output);
++    }
++
++    public bool PushSilence(int frames) => _playback!.PushBuffer(new Vector2[frames]);
++
++    public double HeardSeconds => _playback == null
++        ? 0
++        : _player.GetPlaybackPosition() + AudioServer.GetTimeSinceLastMix() - _outputLatencySeconds;
++
++    public int Underruns => _playback?.GetSkips() ?? 0;
++
++    public void SetRate(double rate) => _player.PitchScale = (float)rate;
++
++    public void SetVolume(float volumeDb) => _player.VolumeDb = volumeDb;
++
++    public void Dispose()
++    {
++        if (_disposed) return;
++        _disposed = true;
++        _player.Stop();
++        _player.QueueFree();
++    }
++}
+diff --git a/android/godot/AndroidPackageSmoke.cs b/android/godot/AndroidPackageSmoke.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..842b9ae5c0e00e399f61a36f39a74eedecce1cc6
+--- /dev/null
++++ b/android/godot/AndroidPackageSmoke.cs
+@@ -0,0 +1,67 @@
++using Godot;
++using Ome.Engine.Frontend.Shell;
++using Ome.Engine.Modding;
++using Ome.Engine.Profiles;
++using Ome.Engine.Sys4;
++using Ome.Engine.Vm;
++using Ome.Mods.Packages;
++using Ome.Scripting.Lua;
++using System.Runtime.InteropServices;
++
++public partial class AndroidMain
++{
++    private static string AndroidAbi => RuntimeInformation.ProcessArchitecture switch
++    {
++        Architecture.X64 => "x86_64",
++        Architecture.Arm64 => "arm64-v8a",
++        var arch => arch.ToString(),
++    };
++
++    private void CheckAndroidPackage(bool strict)
++    {
++        var table = OmeRuntimeMetadata.LoadOpcodeTable();
++        if (table.Count != 558 || !table.TryGet(0x55, out string label, out int argc) || label != "mov" || argc != 2)
++            throw new InvalidDataException("The embedded opcode table is invalid.");
++        ReadOnlySpan<byte> bytes = [0x90, 0xed, 0x8f, 0x97, 0x90, 0x5f, 0x5a, 0x45, 0x52, 0x4f];
++        const string sample = "戦女神ZERO";
++        if (Sys4TextEncoding.Strict.GetString(bytes) != sample ||
++            !Sys4TextEncoding.Strict.GetBytes(sample).AsSpan().SequenceEqual(bytes))
++            throw new InvalidDataException("The CP932 round-trip check failed.");
++
++        var policy = LoadAndroidTextPolicy();
++        string font = CheckJapaneseGlyphs(policy);
++        string chinese = CheckChineseGlyphs(policy);
++        string renderer = RenderingServer.GetCurrentRenderingMethod();
++        string driver = RenderingServer.GetCurrentRenderingDriverName();
++        if (OS.HasFeature("android") &&
++            (renderer != "gl_compatibility" || !driver.StartsWith("opengl3", StringComparison.Ordinal)))
++            throw new InvalidOperationException($"Android requires Compatibility/OpenGL ES. Found {renderer}/{driver}.");
++
++        bool media = AndroidFfmpegNative.TryGetAvailability(out string? reason);
++        if (strict)
++        {
++            CheckCompiledPaths();
++            if (!media) throw new InvalidDataException(reason);
++        }
++        GD.Print($"[android-smoke] ok=true abi={AndroidAbi} renderer={renderer}/{driver} opcodes={table.Count} " +
++                 $"cp932=ok font=\"{font}\" chinese-font={chinese} text-policy={policy.Id} " +
++                 $"ffmpeg={(media ? "4" : "headless")}");
++    }
++
++    private static void CheckCompiledPaths()
++    {
++        if (GameProfileRegistry.BuiltIn.Profiles.Length < 2 || ShellStrings.Embedded("en") is not { Count: > 0 })
++            throw new InvalidDataException("The embedded profiles or shell strings did not load.");
++        if (ShippedPackages.Ids.Count == 0) throw new InvalidDataException("The engine ships no packages.");
++        foreach (string id in ShippedPackages.Ids)
++        {
++            using ModPackage? package = ShippedPackages.Open(id);
++            if (package?.Id != id) throw new InvalidDataException($"The shipped package {id} did not open.");
++        }
++        if (!GameSession.FromJson(new GameSession().ToJson()).ToJson().StartsWith('{'))
++            throw new InvalidDataException("A session snapshot did not round-trip.");
++        using var lua = new LuaModRuntime();
++        var check = lua.Check(new ModSource("smoke", "smoke.lua", "return 1 + 1"));
++        if (check.Errors.Count != 0) throw new InvalidDataException($"Lua did not compile: {check.Errors[0].Message}");
++    }
++}
+diff --git a/android/godot/AndroidSafImport.cs b/android/godot/AndroidSafImport.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..547a91d88ec317181e2a053598682081a77dd97e
+--- /dev/null
++++ b/android/godot/AndroidSafImport.cs
+@@ -0,0 +1,304 @@
++using Godot;
++using Ome.Android.Hosting;
++using System.Globalization;
++using File = System.IO.File;
++
++public enum AndroidSafState
++{
++    Idle, PickingDirectory, CheckingSpace, Copying, Validating, RollingBack,
++    Cancelling, Cancelled, Failed, Finished, PickingArchive, PreparingArchive,
++}
++
++public sealed record AndroidSafStatus(AndroidSafState State, string Message, long Bytes = 0, long TotalBytes = -1);
++
++/// <summary>Owns one SAF transaction. Create, call and poll this object on Godot's main thread.</summary>
++public sealed class AndroidSafImport : IDisposable
++{
++    private readonly GodotObject _plugin;
++    private readonly AndroidGameLibrary _library;
++    private readonly (StringName Name, Callable Callback)[] _signals;
++    private string? _operation;
++    private string? _path;
++    private CancellationTokenSource? _cancellation;
++    private Task? _work;
++    private Action? _onWorkFinished;
++    private bool _disposed;
++
++    public AndroidSafStatus Status { get; private set; } = new(AndroidSafState.Idle, "");
++    public bool IsBusy => _operation != null;
++    public (string Path, string GameId)? ValidatedArchive { get; private set; }
++    public event Action? Changed;
++    public event Action<AndroidLibraryGame>? GameCommitted;
++
++    public AndroidSafImport(GodotObject plugin, AndroidGameLibrary library)
++    {
++        (_plugin, _library) = (plugin, library);
++        _signals =
++        [
++            ("saf_tree_selected", Callable.From<string, string>(OnTreeSelected)),
++            ("saf_progress", Callable.From<string, string, string, string>(OnProgress)),
++            ("saf_completed", Callable.From<string, string>(OnCompleted)),
++            ("saf_failed", Callable.From<string, string, string>(OnFailed)),
++            ("saf_cancelled", Callable.From<string>(OnCancelled)),
++        ];
++        int connected = 0;
++        try
++        {
++            foreach (var (name, callback) in _signals)
++            {
++                Error error = _plugin.Connect(name, callback);
++                if (error != Error.Ok) throw new InvalidOperationException($"无法连接 SAF 信号 {name} ({error})。");
++                connected++;
++            }
++        }
++        catch
++        {
++            foreach (var (name, callback) in _signals.Take(connected)) _plugin.Disconnect(name, callback);
++            throw;
++        }
++    }
++
++    public void OpenGameDirectory()
++    {
++        if (!Begin("tree", AndroidSafState.PickingDirectory, "请选择含 SYS4INI.BIN 的游戏目录。")) return;
++        StartNative("openGameDirectoryPicker");
++    }
++
++    public void ImportArchive()
++    {
++        if (!Begin("import", AndroidSafState.PickingArchive, "请选择存档 ZIP。")) return;
++        _path = _library.NewArchivePath();
++        StartNative("importArchiveFile", _path);
++    }
++
++    public long AvailableStorageBytes =>
++        ParseBytes(_plugin.Call("getAvailableStorageBytes", _library.GamesDirectory).AsString());
++
++    public void DiscardValidatedArchive()
++    {
++        if (ValidatedArchive is not { } archive) return;
++        ValidatedArchive = null;
++        try { File.Delete(archive.Path); }
++        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
++        {
++            GD.PushWarning($"[android-saf] Archive cleanup will retry on startup. {error.Message}");
++        }
++        SetStatus(AndroidSafState.Idle, "");
++    }
++
++    public void ExportArchive(string checkpoint, string gameId)
++    {
++        if (!Begin("export", AndroidSafState.PreparingArchive, "正在打包已完成的存档快照。")) return;
++        string path = _library.NewArchivePath();
++        _path = path;
++        var cancellation = _cancellation!.Token;
++        try { RequireSpace(_library.ArchivesDirectory); }
++        catch (Exception error)
++        {
++            RollBack(error.Message);
++            return;
++        }
++        _work = Task.Run(() => AndroidSaveArchive.Create(checkpoint, gameId, path, cancellation), cancellation);
++        _onWorkFinished = () =>
++        {
++            cancellation.ThrowIfCancellationRequested();
++            SetStatus(AndroidSafState.PickingArchive, "请选择存档 ZIP 的保存位置。");
++            StartNative("exportArchiveFile", path, $"{gameId}-saves-{DateTime.Now:yyyyMMdd-HHmmss}.zip");
++        };
++    }
++
++    public void Cancel()
++    {
++        if (!IsBusy || Status.State == AndroidSafState.Cancelling) return;
++        _cancellation!.Cancel();
++        if (_work == null) _plugin.Call("cancelOperation");
++        SetStatus(AndroidSafState.Cancelling, "正在取消，等待当前操作完成清理。");
++    }
++
++    public void Poll()
++    {
++        if (_work is not { IsCompleted: true } work) return;
++        Action finished = _onWorkFinished!;
++        _work = null;
++        _onWorkFinished = null;
++        try
++        {
++            work.GetAwaiter().GetResult();
++            finished();
++        }
++        catch (OperationCanceledException) { RollBack(null); }
++        catch (Exception error) { RollBack(error.Message); }
++    }
++
++    private bool Begin(string kind, AndroidSafState state, string message)
++    {
++        if (_disposed || IsBusy) return false;
++        DiscardValidatedArchive();
++        _operation = kind;
++        _cancellation = new CancellationTokenSource();
++        SetStatus(state, message);
++        return true;
++    }
++
++    private void OnTreeSelected(string uri, string _)
++    {
++        if (_operation != "tree") return;
++        if (_cancellation!.IsCancellationRequested)
++        {
++            RollBack(null);
++            return;
++        }
++        try
++        {
++            _operation = "copy";
++            _path = _library.NewImportPath();
++            SetStatus(AndroidSafState.CheckingSpace, "正在查询目录大小和可用空间。");
++            RequireSpace(_library.GamesDirectory);
++            StartNative("startCopyTreeToDir", uri, _path);
++        }
++        catch (Exception error) { RollBack(error.Message); }
++    }
++
++    private void OnProgress(string kind, string phase, string completed, string total)
++    {
++        if (_operation != kind || _cancellation!.IsCancellationRequested) return;
++        if (phase == "checking")
++            SetStatus(AndroidSafState.CheckingSpace, "正在查询来源大小和可用空间。");
++        else
++            SetStatus(AndroidSafState.Copying, kind == "export" ? "正在导出存档。" : "正在复制。",
++                      ParseBytes(completed), ParseBytes(total));
++    }
++
++    private void OnCompleted(string kind, string _)
++    {
++        if (_operation != kind) return;
++        if (kind == "export")
++        {
++            string message = DeleteArchive() is { } problem ? $"存档已导出。{problem}" : "存档已导出。";
++            Finish(AndroidSafState.Finished, message);
++            return;
++        }
++        // The plugin returns a canonical Android path. Only use the path assigned by the library.
++        if (_cancellation!.IsCancellationRequested)
++        {
++            RollBack(null);
++            return;
++        }
++        string path = _path!;
++        var cancellation = _cancellation.Token;
++        SetStatus(AndroidSafState.Validating, kind == "copy" ? "正在校验游戏目录。" : "正在校验存档 ZIP。");
++        if (kind == "copy")
++        {
++            Task<AndroidLibraryGame> work = Task.Run(() => _library.CommitImport(path, cancellation), cancellation);
++            _work = work;
++            _onWorkFinished = () =>
++            {
++                AndroidLibraryGame game = work.GetAwaiter().GetResult();
++                Finish(AndroidSafState.Finished, $"已安装并选中 {game.Title}。");
++                GameCommitted?.Invoke(game);
++            };
++        }
++        else
++        {
++            Task<string> work = Task.Run(() => AndroidSaveArchive.Validate(path, cancellation), cancellation);
++            _work = work;
++            _onWorkFinished = () =>
++            {
++                string game = work.GetAwaiter().GetResult();
++                cancellation.ThrowIfCancellationRequested();
++                ValidatedArchive = (path, game);
++                Finish(AndroidSafState.Finished, $"已校验 {game} 的备份。确认恢复后将重新启动游戏。");
++            };
++        }
++    }
++
++    private void OnFailed(string kind, string code, string detail)
++    {
++        if (_operation != kind) return;
++        string reason = code switch
++        {
++            "permission_revoked" => "文档访问授权失效，请重新选择。",
++            "no_space" => "目标存储空间不足。",
++            "cleanup_failed" => "暂存清理失败。",
++            _ => "",
++        };
++        RollBack($"{reason}{detail}");
++    }
++
++    private void OnCancelled(string kind)
++    {
++        if (_operation == kind) RollBack(null);
++    }
++
++    private void StartNative(StringName method, params Variant[] arguments)
++    {
++        try
++        {
++            if (!_plugin.Call(method, arguments).AsBool()) RollBack("SAF 插件正忙，请稍后重试。");
++        }
++        catch (Exception error) { RollBack(error.Message); }
++    }
++
++    private void RequireSpace(string path) =>
++        AndroidGameLibrary.CheckFreeSpace(ParseBytes(_plugin.Call("getAvailableStorageBytes", path).AsString()));
++
++    private static long ParseBytes(string value) =>
++        long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out long bytes) ? bytes : -1;
++
++    private void RollBack(string? message)
++    {
++        if (!IsBusy) return;
++        SetStatus(AndroidSafState.RollingBack, "正在清理暂存。");
++        try
++        {
++            if (_operation == "copy" && _path != null) _library.DiscardImport(_path);
++            if (_operation is "import" or "export" && DeleteArchive() is { } problem) message = $"{message} {problem}".Trim();
++        }
++        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
++        {
++            message = $"{message} 暂存清理失败：{error.Message}".Trim();
++        }
++        Finish(message == null ? AndroidSafState.Cancelled : AndroidSafState.Failed, message ?? "已取消。");
++    }
++
++    private string? DeleteArchive()
++    {
++        if (_path == null || !File.Exists(_path)) return null;
++        try { File.Delete(_path); return null; }
++        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
++        {
++            return $"暂存清理将在下次启动重试：{error.Message}";
++        }
++    }
++
++    private void Finish(AndroidSafState state, string message)
++    {
++        GD.Print($"[android-saf] {_operation} {state}: {message}");
++        _operation = null;
++        _path = null;
++        _cancellation?.Dispose();
++        _cancellation = null;
++        SetStatus(state, message);
++    }
++
++    private void SetStatus(AndroidSafState state, string message, long bytes = 0, long total = -1)
++    {
++        Status = new AndroidSafStatus(state, message, bytes, total);
++        Changed?.Invoke();
++    }
++
++    public void Dispose()
++    {
++        if (_disposed) return;
++        _disposed = true;
++        DiscardValidatedArchive();
++        // At exit Android may already have released the plugin singleton, and its connections with it.
++        if (GodotObject.IsInstanceValid(_plugin))
++        {
++            if (IsBusy) Cancel();
++            foreach (var (name, callback) in _signals) _plugin.Disconnect(name, callback);
++        }
++        else _cancellation?.Cancel();
++        _cancellation?.Dispose();
++    }
++}
+diff --git a/android/godot/AndroidScreenshots.cs b/android/godot/AndroidScreenshots.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..bbc255c17c6bc3eb41e19fb29885ceb33edae11d
+--- /dev/null
++++ b/android/godot/AndroidScreenshots.cs
+@@ -0,0 +1,44 @@
++using Godot;
++
++public partial class AndroidMain
++{
++    private void SaveAndroidScreenshot()
++    {
++        if (_gameViewport == null) return;
++        try
++        {
++            const string folder = "user://screenshots";
++            Directory.CreateDirectory(ProjectSettings.GlobalizePath(folder));
++            string name = $"{DateTime.UtcNow:yyyyMMdd-HHmmss-fff}-{Time.GetTicksMsec()}.png";
++            string path = $"{folder}/{name}";
++            using Image image = _gameViewport.GetTexture().GetImage();
++            if (image.IsEmpty()) throw new IOException("The game has not rendered a frame.");
++            Error error = image.SavePng(path);
++            if (error != Error.Ok) throw new IOException(error.ToString());
++            GD.Print($"[android-screenshot] {path}");
++            ShowScreenshotNotice("Screenshot saved");
++        }
++        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
++        {
++            GD.PushWarning($"[android-screenshot] {error.Message}");
++            ShowScreenshotNotice("Screenshot failed");
++        }
++    }
++
++    private void ShowScreenshotNotice(string message)
++    {
++        var toast = new Label
++        {
++            Text = message,
++            HorizontalAlignment = HorizontalAlignment.Center,
++            MouseFilter = MouseFilterEnum.Ignore,
++            ZIndex = 10,
++        };
++        toast.AddThemeFontSizeOverride("font_size", InterfacePixels(20));
++        toast.AddThemeConstantOverride("outline_size", 6);
++        AddChild(toast);
++        toast.SetAnchorsAndOffsetsPreset(LayoutPreset.BottomWide);
++        toast.OffsetTop = -InterfacePixels(52);
++        GetTree().CreateTimer(1.6).Timeout += toast.QueueFree;
++    }
++}
+diff --git a/android/godot/AndroidTextFonts.cs b/android/godot/AndroidTextFonts.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a1d67494085b4ddcd0598e53ffb9a0af3cf9af9
+--- /dev/null
++++ b/android/godot/AndroidTextFonts.cs
+@@ -0,0 +1,139 @@
++using Godot;
++using Ome.Engine.Model;
++using Ome.Engine.Sys4;
++using Ome.Engine.Text;
++using System.Security.Cryptography;
++
++public partial class AndroidMain
++{
++    private const string JapaneseFontName = "Noto Sans JP";
++    private InstalledFontIndex? _androidFonts;
++    private InstalledFontIndex? _chineseFonts;
++
++    // The CJK fonts Android systems ship, with the family names their faces declare. The first file present is used.
++    private static readonly string[] SystemChineseFontFiles =
++    [
++        "/system/fonts/NotoSansCJK-Regular.ttc",
++        "/system/fonts/NotoSansSC-Regular.otf",
++        "/system/fonts/DroidSansFallbackFull.ttf",
++        "/system/fonts/DroidSansFallback.ttf",
++    ];
++    private static readonly string[] ChineseFontFamilies =
++        ["Noto Sans CJK SC", "Noto Sans SC", "Droid Sans Fallback"];
++
++    private static PortableTextRenderingPolicy LoadAndroidTextPolicy(string? path = null)
++    {
++        var policy = PortableTextRenderingPolicy.Load(path ?? PortableTextRenderingPolicy.JapaneseFallbackResourcePath);
++        foreach (PortableFontFamilyPolicy family in policy.Families)
++        {
++            family.Substitutes = [JapaneseFontName, .. family.Substitutes];
++        }
++        policy.DefaultSubstitutes = [JapaneseFontName, .. policy.DefaultSubstitutes];
++        return policy;
++    }
++
++    private AndroidGlyphRasterizer CreateAndroidRasterizer(PortableTextRenderingPolicy policy,
++                                                           bool preferChinese = false)
++    {
++        OpenTypeFace japanese = AndroidFonts().Resolve(JapaneseFontName, 400)?.Face
++            ?? throw new InvalidDataException("Noto Sans JP is missing from the installed font index.");
++        return new AndroidGlyphRasterizer(new GodotTextServerGlyphMaskRasterizer(policy, AndroidFonts),
++            () => CreateChineseRasterizer(), japanese, preferChinese);
++    }
++
++    private GodotTextServerGlyphMaskRasterizer? CreateChineseRasterizer()
++    {
++        if (ChineseFonts() is not { } fonts) return null;
++        var policy = PortableTextRenderingPolicy.Load(PortableTextRenderingPolicy.JapaneseFallbackResourcePath);
++        policy.DefaultSubstitutes = ChineseFontFamilies;
++        foreach (PortableFontFamilyPolicy family in policy.Families) family.Substitutes = ChineseFontFamilies;
++        return new GodotTextServerGlyphMaskRasterizer(policy, () => fonts);
++    }
++
++    private InstalledFontIndex? ChineseFonts()
++    {
++        if (_chineseFonts != null) return _chineseFonts;
++        foreach (string path in SystemChineseFontFiles)
++        {
++            if (!System.IO.File.Exists(path)) continue;
++            try
++            {
++                var fonts = InstalledFontIndex.FromFaces(OpenTypeFace.ReadFile(path));
++                if (ChineseFontFamilies.All(name => fonts.Family(name) == null)) continue;
++                GD.Print($"[text] Chinese glyphs come from {path}");
++                return _chineseFonts = fonts;
++            }
++            catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException
++                                           or ArgumentException or OverflowException)
++            {
++                GD.PushWarning($"[text] {path}: {error.Message}");
++            }
++        }
++        GD.PushWarning("[text] No system Chinese font was found; the text server's fallback is used.");
++        return null;
++    }
++
++    private InstalledFontIndex AndroidFonts()
++    {
++        if (_androidFonts != null) return _androidFonts;
++        // The shared rasterizer opens each indexed face at OpenTypeFace.Source. Materialize the embedded
++        // font in private storage under its content hash so an updated APK gets a new path.
++        byte[] data = ShellAssets.Font.Data;
++        string cache = ProjectSettings.GlobalizePath("user://font-cache");
++        Directory.CreateDirectory(cache);
++        string file = Path.Combine(cache, $"NotoSansJP-{Convert.ToHexString(SHA256.HashData(data))}.otf");
++        if (!System.IO.File.Exists(file))
++        {
++            string pending = $"{file}.{Guid.NewGuid():N}.tmp";
++            try
++            {
++                System.IO.File.WriteAllBytes(pending, data);
++                System.IO.File.Move(pending, file, overwrite: true);
++            }
++            finally { System.IO.File.Delete(pending); }
++        }
++        return _androidFonts = InstalledFontIndex.FromFaces(OpenTypeFace.ReadFile(file));
++    }
++
++    private Func<IReadOnlyList<EnumeratedFontFamily>> AndroidFontFamilies(Sys4StartupSettings settings)
++        => () => FontFamilyCatalog.Build(new OpenTypeFontFamilySource(AndroidFonts()),
++                                          settings.UseProportionalFont, settings.ValidFontCheckers);
++
++    private string CheckJapaneseGlyphs(PortableTextRenderingPolicy policy)
++    {
++        using var rasterizer = CreateAndroidRasterizer(policy);
++        foreach ((char scalar, ushort cp932) in new (char, ushort)[]
++                 { ('戦', 0x90ed), ('女', 0x8f97), ('神', 0x905f), ('あ', 0x82a0), ('ア', 0x8341) })
++            CheckGlyph(rasterizer, scalar, cp932);
++        return JapaneseFontName;
++    }
++
++    // Simplified characters that CP932 lacks, so they need the system's CJK font.
++    private string CheckChineseGlyphs(PortableTextRenderingPolicy policy)
++    {
++        using var rasterizer = CreateAndroidRasterizer(policy, preferChinese: true);
++        try
++        {
++            foreach (char scalar in "这说们为汉") CheckGlyph(rasterizer, scalar, 0);
++            return "ok";
++        }
++        catch (InvalidDataException error)
++        {
++            GD.PushWarning($"[text] {error.Message}");
++            return "missing";
++        }
++    }
++
++    private static void CheckGlyph(AndroidGlyphRasterizer rasterizer, char scalar, ushort cp932)
++    {
++        const int height = 24;
++        var request = new GlyphRasterRequest("ＭＳ 明朝", height, 0, 400, scalar, cp932,
++                                              GlyphRasterPolicy.PortableUnicode, antialias: true);
++        GlyphMask mask = rasterizer.Rasterize(request);
++        if (mask.Width == 0 || mask.Height == 0)
++            throw new InvalidDataException($"The font rendered U+{(int)scalar:X4} without ink.");
++        // The ink must stay inside a surface of the requested height, as ＭＳ faces do.
++        if (mask.Ascent is not { } ascent || ascent - mask.OriginY < 0 || ascent - mask.OriginY + mask.Height > height)
++            throw new InvalidDataException($"U+{(int)scalar:X4} leaves its {height}-pixel cell.");
++    }
++}
+diff --git a/android/godot/AndroidTouchOverlay.cs b/android/godot/AndroidTouchOverlay.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..71d7da71b020fbb106434bfc50fb2111a874bd57
+--- /dev/null
++++ b/android/godot/AndroidTouchOverlay.cs
+@@ -0,0 +1,139 @@
++using Godot;
++using Ome.Engine.Hosting;
++
++public partial class AndroidMain
++{
++    private enum Shortcut { Cancel, Menu, Log, Auto, Skip, Screenshot, Library, Toggle }
++
++    private static readonly Shortcut[] LeftShortcuts = [Shortcut.Cancel, Shortcut.Menu, Shortcut.Log];
++    private static readonly Shortcut[] RightShortcuts = [Shortcut.Auto, Shortcut.Skip, Shortcut.Screenshot, Shortcut.Toggle];
++    private static readonly Shortcut[] LibraryShortcuts = [Shortcut.Auto, Shortcut.Skip, Shortcut.Screenshot, Shortcut.Library, Shortcut.Toggle];
++    private readonly Dictionary<Shortcut, Button> _shortcuts = [];
++    private readonly Dictionary<int, Shortcut> _overlayTouches = [];
++    private Control? _touchOverlay;
++    private bool _overlayExpanded = true;
++
++    private void CreateTouchOverlay()
++    {
++        if (!_config.TouchControls) return;
++        _touchOverlay = new Control { MouseFilter = MouseFilterEnum.Ignore, ZIndex = 5 };
++        AddChild(_touchOverlay);
++        _touchOverlay.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
++        foreach ((Shortcut action, string label) in new (Shortcut, string)[]
++        {
++            (Shortcut.Cancel, "R-Click"), (Shortcut.Menu, "Menu"), (Shortcut.Log, "Log"),
++            (Shortcut.Auto, "Auto"), (Shortcut.Skip, "Skip"), (Shortcut.Screenshot, "Shot"),
++            (Shortcut.Library, "Library"), (Shortcut.Toggle, "Hide"),
++        })
++        {
++            if (action == Shortcut.Library && (_safLibrary == null || _config.TynHost)) continue;
++            var button = new Button
++            {
++                Text = label,
++                FocusMode = FocusModeEnum.None,
++                MouseFilter = MouseFilterEnum.Ignore,
++                ToggleMode = true,
++                ClipText = true,
++                Modulate = new Color(1, 1, 1, 0.84f),
++            };
++            button.AddThemeStyleboxOverride("normal", ShortcutStyle(new Color("#29333f")));
++            button.AddThemeStyleboxOverride("pressed", ShortcutStyle(new Color("#315e79")));
++            _shortcuts.Add(action, button);
++            _touchOverlay.AddChild(button);
++        }
++    }
++
++    private static StyleBoxFlat ShortcutStyle(Color color) => new()
++    {
++        BgColor = color,
++        CornerRadiusTopLeft = 8,
++        CornerRadiusTopRight = 8,
++        CornerRadiusBottomLeft = 8,
++        CornerRadiusBottomRight = 8,
++    };
++
++    private void LayoutTouchOverlay()
++    {
++        if (_touchOverlay == null || _canvas.Width <= 0) return;
++        Place(LeftShortcuts, right: false);
++        Place(!_overlayExpanded ? [Shortcut.Toggle]
++            : _shortcuts.ContainsKey(Shortcut.Library) ? LibraryShortcuts : RightShortcuts, right: true);
++        _shortcuts[Shortcut.Toggle].Text = _overlayExpanded ? "Hide" : "Tools";
++        foreach (var (action, button) in _shortcuts)
++            button.Visible = action == Shortcut.Toggle || _overlayExpanded;
++
++        void Place(Shortcut[] actions, bool right)
++        {
++            AndroidButtonRect[] rects = AndroidStageLayout.Column(_canvas, Size.X, Size.Y, actions.Length, right);
++            for (int i = 0; i < rects.Length; i++)
++            {
++                var button = _shortcuts[actions[i]];
++                button.AddThemeFontSizeOverride("font_size", InterfacePixels(18));
++                button.Position = new Vector2((float)rects[i].X, (float)rects[i].Y);
++                button.Size = new Vector2((float)rects[i].Width, (float)rects[i].Height);
++            }
++        }
++    }
++
++    private bool RouteOverlay(int finger, Vector2 position, bool down, bool cancelled)
++    {
++        if (down && !cancelled)
++        {
++            foreach (var (action, button) in _shortcuts)
++            {
++                if (!button.Visible || !button.GetGlobalRect().HasPoint(position)) continue;
++                _overlayTouches[finger] = action;
++                button.SetPressedNoSignal(true);
++                return true;
++            }
++            return false;
++        }
++        if (!_overlayTouches.Remove(finger, out Shortcut captured)) return false;
++        Button target = _shortcuts[captured];
++        if (!cancelled && target.Visible && target.GetGlobalRect().HasPoint(position))
++            ActivateShortcut(captured);
++        UpdateOverlayToggles();
++        return true;
++    }
++
++    private void ActivateShortcut(Shortcut action)
++    {
++        switch (action)
++        {
++            case Shortcut.Cancel: RightClick(); break;
++            case Shortcut.Menu: OpenExitConfirmation(); break;
++            case Shortcut.Log: _waits?.MouseWheel(120); break;
++            case Shortcut.Auto: _shell?.RequestAutoMessageToggle(); break;
++            case Shortcut.Skip: ToggleSkip(); break;
++            case Shortcut.Screenshot: SaveAndroidScreenshot(); break;
++            case Shortcut.Library: ShowSafLibrary(); break;
++            case Shortcut.Toggle:
++                _overlayExpanded = !_overlayExpanded;
++                LayoutTouchOverlay();
++                break;
++        }
++    }
++
++    private void UpdateOverlayToggles()
++    {
++        foreach (var (action, button) in _shortcuts)
++        {
++            bool active = action switch
++            {
++                Shortcut.Skip => _skipHeld,
++                Shortcut.Auto => _vm?.SkipAndAuto.AutoMessageEnabled == true,
++                _ => false,
++            };
++            button.SetPressedNoSignal(active || _overlayTouches.ContainsValue(action));
++        }
++    }
++
++    private void CloseTouchOverlay()
++    {
++        _touchOverlay?.Hide();
++        _touchOverlay?.QueueFree();
++        _touchOverlay = null;
++        _shortcuts.Clear();
++        _overlayTouches.Clear();
++    }
++}
+diff --git a/android/godot/AndroidWindowDevice.cs b/android/godot/AndroidWindowDevice.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b073338cebe3fd357c13ddabcdfefc1cd73c49a6
+--- /dev/null
++++ b/android/godot/AndroidWindowDevice.cs
+@@ -0,0 +1,119 @@
++using Godot;
++using Ome.Engine.Devices;
++using Ome.Engine.Hosting;
++using Ome.Engine.Model;
++using Ome.Engine.Sys4;
++
++public partial class AndroidMain : IWindowDevice, ICursorDevice
++{
++    private SubViewport? _gameViewport;
++    private TextureRect? _gameView;
++    private TextureRect? _softwareView;
++    private GpuRetainedRenderer? _gpuRenderer;
++    private ReferenceRenderer? _softwareRenderer;
++    private Image? _softwareImage;
++    private ImageTexture? _softwareTexture;
++    private AndroidCanvasRect _canvas;
++    private bool _preferGpu;
++
++    private void SetupGameView(Sys4LogicalCanvas logical, bool preferGpu)
++    {
++        _preferGpu = preferGpu;
++        var resolution = new Vector2I(logical.Width, logical.Height);
++        _gameViewport = new SubViewport
++        {
++            Size = resolution,
++            Disable3D = true,
++            GuiDisableInput = true,
++            RenderTargetUpdateMode = SubViewport.UpdateMode.Always,
++        };
++        AddChild(_gameViewport);
++        var stage = new Node2D();
++        _gameViewport.AddChild(stage);
++        _softwareImage = Image.CreateEmpty(logical.Width, logical.Height, false, Image.Format.Rgba8);
++        _softwareTexture = ImageTexture.CreateFromImage(_softwareImage);
++        _softwareView = new TextureRect
++        {
++            Size = resolution,
++            Texture = _softwareTexture,
++            ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
++            MouseFilter = MouseFilterEnum.Ignore,
++            Material = new ShaderMaterial
++            {
++                Shader = new Shader { Code = "shader_type canvas_item; render_mode unshaded; void fragment() { COLOR.a = 1.0; }" },
++            },
++        };
++        stage.AddChild(_softwareView);
++        _gpuRenderer = new GpuRetainedRenderer(stage);
++        _softwareRenderer = new ReferenceRenderer(logical);
++
++        _gameView = new TextureRect
++        {
++            Texture = _gameViewport.GetTexture(),
++            ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
++            MouseFilter = MouseFilterEnum.Ignore,
++            ZIndex = -1,
++        };
++        AddChild(_gameView);
++        CreateTouchOverlay();
++        LayoutGame();
++    }
++
++    private void LayoutGame()
++    {
++        if (_gameView == null || _gameViewport == null) return;
++        var logical = _gameViewport.Size;
++        // Reserve room for the shortcut columns on displays that have little natural pillarboxing.
++        _canvas = AndroidStageLayout.Canvas(Size.X, Size.Y, logical.X, logical.Y);
++        _gameView.Position = new Vector2((float)_canvas.X, (float)_canvas.Y);
++        _gameView.Size = new Vector2((float)_canvas.Width, (float)_canvas.Height);
++        LayoutTouchOverlay();
++    }
++
++    private void PresentFrame(FrameDescription frame)
++    {
++        bool gpu = _preferGpu && _gpuRenderer!.TryDraw(frame);
++        _gpuRenderer!.Visible = gpu;
++        _softwareView!.Visible = !gpu;
++        if (gpu) return;
++        ReferenceRenderer renderer = _softwareRenderer!;
++        renderer.Draw(frame);
++        _softwareImage!.SetData(renderer.Width, renderer.Height, false, Image.Format.Rgba8, renderer.Pixels);
++        _softwareTexture!.Update(_softwareImage);
++    }
++
++    private void CloseGameView()
++    {
++        CloseTouchOverlay();
++        _gpuRenderer?.Dispose();
++        _gpuRenderer = null;
++        if (_gameView != null)
++        {
++            _gameView.Hide();
++            _gameView.Texture = null;
++            _gameView.QueueFree();
++            _gameView = null;
++        }
++        if (_gameViewport != null)
++        {
++            _gameViewport.RenderTargetUpdateMode = SubViewport.UpdateMode.Disabled;
++            _gameViewport.QueueFree();
++            _gameViewport = null;
++        }
++        _softwareView = null;
++        _softwareTexture?.Dispose();
++        _softwareTexture = null;
++        _softwareImage?.Dispose();
++        _softwareImage = null;
++        _softwareRenderer = null;
++    }
++
++    void IWindowDevice.ShowScreenMode(bool windowed) => LayoutGame();
++    (int Width, int Height)? IWindowDevice.GameAreaSize =>
++        _gameViewport == null ? null : (_gameViewport.Size.X, _gameViewport.Size.Y);
++
++    // Touch has no desktop cursor. The VM still owns its logical pointer position.
++    void ICursorDevice.SetCursor(RgbaImage image, int hotspotX, int hotspotY) { }
++    void ICursorDevice.ClearCursor() { }
++    void ICursorDevice.WarpCursor(int x, int y) { }
++}
+diff --git a/android/godot/OME.csproj b/android/godot/OME.csproj
+new file mode 100644
+index 0000000000000000000000000000000000000000..dba9b8527a6462aeca2e44bee9e1a5c32fd3d27a
+--- /dev/null
++++ b/android/godot/OME.csproj
+@@ -0,0 +1,21 @@
++<Project Sdk="Godot.NET.Sdk/4.7.0">
++  <PropertyGroup>
++    <TargetFramework>net10.0</TargetFramework>
++    <AssemblyName>OME</AssemblyName>
++    <EnableDynamicLoading>true</EnableDynamicLoading>
++    <Nullable>enable</Nullable>
++    <ImplicitUsings>enable</ImplicitUsings>
++    <OmeProgram>true</OmeProgram>
++    <SharedGodot>../../godot</SharedGodot>
++  </PropertyGroup>
++  <ItemGroup>
++    <ProjectReference Include="../hosting/Ome.Android.Hosting.csproj" />
++    <ProjectReference Include="../../engine/Ome.Engine.Frontend/Ome.Engine.Frontend.csproj" />
++    <ProjectReference Include="../../engine/Ome.Mods/Ome.Mods.csproj" />
++    <ProjectReference Include="../../engine/Ome.Scripting.Lua/Ome.Scripting.Lua.csproj" />
++    <Compile Include="$(SharedGodot)/GpuRetainedRenderer.cs;$(SharedGodot)/GodotTextServerGlyphMaskRasterizer.cs;$(SharedGodot)/PortableTextRenderingPolicy.cs;$(SharedGodot)/OmeRuntimeMetadata.cs;$(SharedGodot)/PortJson.cs;$(SharedGodot)/ShellAssets.cs;$(SharedGodot)/Win32VirtualKeyTranslator.cs"
++             Link="Shared/%(Filename)%(Extension)" />
++    <EmbeddedResource Include="$(SharedGodot)/assets/NotoSansJP-Regular.otf" LogicalName="OME.Assets.NotoSansJP-Regular.otf" />
++    <EmbeddedResource Include="assets/ome-icon.svg" LogicalName="OME.Assets.ome-icon.svg" />
++  </ItemGroup>
++</Project>
+diff --git a/android/godot/OME.sln b/android/godot/OME.sln
+new file mode 100644
+index 0000000000000000000000000000000000000000..d873e30cccd600e8c63159cae70cc3bc66657405
+--- /dev/null
++++ b/android/godot/OME.sln
+@@ -0,0 +1,19 @@
++Microsoft Visual Studio Solution File, Format Version 12.00
++# Visual Studio Version 17
++Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "OME", "OME.csproj", "{BB272AF9-B9F1-414C-9893-3DBE3131D21C}"
++EndProject
++Global
++	GlobalSection(SolutionConfigurationPlatforms) = preSolution
++		Debug|Any CPU = Debug|Any CPU
++		ExportDebug|Any CPU = ExportDebug|Any CPU
++		ExportRelease|Any CPU = ExportRelease|Any CPU
++	EndGlobalSection
++	GlobalSection(ProjectConfigurationPlatforms) = postSolution
++		{BB272AF9-B9F1-414C-9893-3DBE3131D21C}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
++		{BB272AF9-B9F1-414C-9893-3DBE3131D21C}.Debug|Any CPU.Build.0 = Debug|Any CPU
++		{BB272AF9-B9F1-414C-9893-3DBE3131D21C}.ExportDebug|Any CPU.ActiveCfg = ExportDebug|Any CPU
++		{BB272AF9-B9F1-414C-9893-3DBE3131D21C}.ExportDebug|Any CPU.Build.0 = ExportDebug|Any CPU
++		{BB272AF9-B9F1-414C-9893-3DBE3131D21C}.ExportRelease|Any CPU.ActiveCfg = ExportRelease|Any CPU
++		{BB272AF9-B9F1-414C-9893-3DBE3131D21C}.ExportRelease|Any CPU.Build.0 = ExportRelease|Any CPU
++	EndGlobalSection
++EndGlobal
+diff --git a/android/godot/addons/ome_saf/export_plugin.gd b/android/godot/addons/ome_saf/export_plugin.gd
+new file mode 100644
+index 0000000000000000000000000000000000000000..ac15617c7651ea36593ec051db791f2a66f3e568
+--- /dev/null
++++ b/android/godot/addons/ome_saf/export_plugin.gd
+@@ -0,0 +1,24 @@
++@tool
++extends EditorPlugin
++
++var export_plugin: EditorExportPlugin
++
++func _enter_tree() -> void:
++	export_plugin = SafExport.new()
++	add_export_plugin(export_plugin)
++
++func _exit_tree() -> void:
++	remove_export_plugin(export_plugin)
++	export_plugin = null
++
++class SafExport extends EditorExportPlugin:
++	func _get_name() -> String:
++		return "OmeSaf"
++
++	func _supports_platform(platform: EditorExportPlatform) -> bool:
++		return platform is EditorExportPlatformAndroid
++
++	func _get_android_libraries(_platform: EditorExportPlatform, debug: bool) -> PackedStringArray:
++		if debug:
++			return PackedStringArray(["ome_saf/saf-debug.aar"])
++		return PackedStringArray(["ome_saf/saf-release.aar"])
+diff --git a/android/godot/addons/ome_saf/plugin.cfg b/android/godot/addons/ome_saf/plugin.cfg
+new file mode 100644
+index 0000000000000000000000000000000000000000..87b1ad734c09f982b6f4b8993974e37ef591b70f
+--- /dev/null
++++ b/android/godot/addons/ome_saf/plugin.cfg
+@@ -0,0 +1,6 @@
++[plugin]
++name="OME SAF"
++description="Android Storage Access Framework for OME"
++author="OpenMaidEngine"
++version="0.1"
++script="export_plugin.gd"
+diff --git a/android/godot/assets/ome-icon.svg b/android/godot/assets/ome-icon.svg
+new file mode 100644
+index 0000000000000000000000000000000000000000..2684c73b07ec3ffa811c086ce830ad9f4287acbd
+--- /dev/null
++++ b/android/godot/assets/ome-icon.svg
+@@ -0,0 +1,6 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
++  <!-- Importable Android copy of assets/ome-icon.svg, which stays embedded in the managed shell. -->
++  <rect x="8" y="8" width="240" height="240" rx="52" fill="#2d3a6b"/>
++  <circle cx="128" cy="160" r="52" fill="none" stroke="#ffffff" stroke-width="24"/>
++  <path d="M65.5,130.8 L45.5,121.5 A18.0,18.0 0 0 1 65.6,93.8 A18.0,18.0 0 0 1 94.4,75.4 A18.0,18.0 0 0 1 128.0,69.0 A18.0,18.0 0 0 1 161.6,75.4 A18.0,18.0 0 0 1 190.4,93.8 A18.0,18.0 0 0 1 210.5,121.5 L190.5,130.8 A69,69 0 0 0 65.5,130.8Z" fill="#ffffff"/>
++</svg>
+diff --git a/android/godot/config/japanese-text-rendering.json b/android/godot/config/japanese-text-rendering.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..0e8debc2f3be7a1cb40635015d757466b552f35b
+--- /dev/null
++++ b/android/godot/config/japanese-text-rendering.json
+@@ -0,0 +1,55 @@
++{
++  "id": "sys4-japanese-godot-system-font-v2",
++  "fontCacheCapacity": 8,
++  "glyphMaskCacheCapacity": 2048,
++  "raster": {
++    "antialiasing": "gray",
++    "hinting": "normal",
++    "subpixelPositioning": "disabled",
++    "allowSystemFallback": true,
++    "multichannelSignedDistanceField": false,
++    "regularWeight": 400,
++    "boldWeight": 700,
++    "boldThreshold": 700
++  },
++  "defaultSubstitutes": [
++    "Noto Sans CJK JP",
++    "Noto Sans JP",
++    "Yu Gothic",
++    "Hiragino Kaku Gothic ProN",
++    "IPAGothic",
++    "sans-serif"
++  ],
++  "families": [
++    {
++      "requested": [ "ＭＳ 明朝", "MS Mincho" ],
++      "substitutes": [
++        "ＭＳ 明朝",
++        "MS Mincho",
++        "BIZ UDMincho",
++        "IPAMincho",
++        "Noto Serif CJK JP",
++        "Noto Serif JP",
++        "Yu Mincho",
++        "Hiragino Mincho ProN",
++        "serif"
++      ]
++    },
++    {
++      "requested": [ "ＭＳ ゴシック", "MS Gothic" ],
++      "substitutes": [
++        "ＭＳ ゴシック",
++        "MS Gothic",
++        "Noto Sans Mono CJK JP",
++        "BIZ UDGothic",
++        "IPAGothic",
++        "Osaka-Mono",
++        "Noto Sans CJK JP",
++        "Noto Sans JP",
++        "Yu Gothic",
++        "Hiragino Kaku Gothic ProN",
++        "sans-serif"
++      ]
++    }
++  ]
++}
+diff --git a/android/godot/project.godot b/android/godot/project.godot
+new file mode 100644
+index 0000000000000000000000000000000000000000..31d037f8ee6c41386e6c76eb2ab5a6efb9742a06
+--- /dev/null
++++ b/android/godot/project.godot
+@@ -0,0 +1,29 @@
++config_version=5
++
++[application]
++config/name="OpenMaidEngine"
++run/main_scene="res://AndroidMain.tscn"
++config/features=PackedStringArray("4.7", "C#", "GL Compatibility")
++config/icon="res://assets/ome-icon.svg"
++config/auto_accept_quit=false
++
++[display]
++window/size/viewport_width=1280
++window/size/viewport_height=720
++window/handheld/orientation=0
++
++[dotnet]
++project/assembly_name="OME"
++
++[editor_plugins]
++enabled=PackedStringArray("res://addons/ome_saf/plugin.cfg")
++
++[input_devices]
++pointing/emulate_mouse_from_touch=false
++pointing/emulate_touch_from_mouse=false
++
++[rendering]
++renderer/rendering_method="gl_compatibility"
++renderer/rendering_method.mobile="gl_compatibility"
++environment/defaults/default_clear_color=Color(0, 0, 0, 1)
++textures/vram_compression/import_etc2_astc=true

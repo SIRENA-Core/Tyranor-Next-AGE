@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <string name="tyn_app_name">Tyranor Next · AGE</string>
+  <string name="tyn_err_title">无法启动 AGE 游戏</string>
+  <string name="tyn_err_invalid_request">启动参数无效：%1$s</string>
+  <string name="tyn_err_storage_permission">需要授予「所有文件访问」权限，才能直接读取外置存储中的游戏目录。授权后将自动继续启动。</string>
+  <string name="tyn_err_open_failed">准备游戏运行环境失败：%1$s</string>
+  <string name="tyn_btn_grant_permission">前往授权</string>
+  <string name="tyn_btn_close">关闭</string>
+</resources>

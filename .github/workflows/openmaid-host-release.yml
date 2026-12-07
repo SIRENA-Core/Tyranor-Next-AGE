@@ -1,0 +1,294 @@
+name: Build OpenMaid Host APK
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "发布标签（如 v0.1.0；填写后自动同步上游、回写 main 并正式发布 Release，留空仅做构建校验）"
+        required: false
+        default: ""
+        type: string
+      target_commit:
+        description: "可选：指定同步的 OpenMaidEngine 提交或标签（留空默认同步上游 develop 最新提交）"
+        required: false
+        default: ""
+        type: string
+      configuration:
+        description: "构建类型（Release 或 Debug）"
+        required: false
+        default: "Release"
+        type: choice
+        options:
+          - Release
+          - Debug
+      use_dev_signing:
+        description: "无正式签名证书时使用临时调试密钥（仅在未填 release_tag 的测试构建生效）"
+        required: false
+        default: "true"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: 检出宿主仓库
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 安装 JDK 17、Python 3.12 与 .NET 10 SDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.404"
+
+      - name: 同步 OpenMaidEngine 上游更新并刷新目录与版本号
+        id: sync
+        run: |
+          IS_RELEASE="false"
+          RELEASE_TAG=""
+          if [ "${{ github.event_name }}" = "push" ] && [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            IS_RELEASE="true"
+            RELEASE_TAG="${{ github.ref_name }}"
+          elif [ -n "${{ inputs.release_tag }}" ]; then
+            RELEASE_TAG="${{ inputs.release_tag }}"
+            if ! printf '%s' "$RELEASE_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+              echo "非法的发布标签：$RELEASE_TAG（期望形如 v0.1.0 或 v0.1.1-rc1）" >&2
+              exit 1
+            fi
+            IS_RELEASE="true"
+          fi
+
+          ARGS=(--source "${{ runner.temp }}/openmaid-src" --github-output "$GITHUB_OUTPUT")
+          if [ -n "${{ inputs.target_commit }}" ]; then
+            ARGS+=(--target-commit "${{ inputs.target_commit }}")
+          fi
+          if [ "$IS_RELEASE" = "true" ]; then
+            ARGS+=(--release-tag "$RELEASE_TAG")
+          fi
+
+          python3 tools/openmaid/sync-upstream.py "${ARGS[@]}"
+          {
+            echo "is_release=$IS_RELEASE"
+            echo "release_tag=$RELEASE_TAG"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 运行全部工具、Java 宿主契约与 Android 专项单测
+        run: |
+          python3 tools/openmaid/check-host-manifest.py
+          python3 tools/openmaid/test-host-manifest.py
+          python3 tools/openmaid/test-upstream-integrity.py
+          python3 tools/openmaid/test-patch-series.py
+          python3 tools/openmaid/test-export-catalog.py
+          python3 tools/openmaid/test-sync-upstream.py
+          python3 tools/openmaid/verify-upstream.py --source "${{ runner.temp }}/openmaid-src" --patched
+          python3 tools/openmaid/export-catalog.py --source "${{ runner.temp }}/openmaid-src" --check
+
+          mkdir -p "${{ runner.temp }}/host-tests"
+          javac --release 17 -encoding UTF-8 -d "${{ runner.temp }}/host-tests" \
+            engine/openmaid/host-apk/src/main/java/com/tyranor/next/age/AgeContract.java \
+            engine/openmaid/host-apk/src/main/java/com/tyranor/next/age/AgeCatalog.java \
+            engine/openmaid/host-apk/src/main/java/com/tyranor/next/age/AgeSettings.java \
+            engine/openmaid/host-apk/src/main/java/com/tyranor/next/age/AgeRequest.java \
+            engine/openmaid/host-apk/src/test/java/com/tyranor/next/age/AgeHostTests.java
+          java -cp "${{ runner.temp }}/host-tests" com.tyranor.next.age.AgeHostTests engine/openmaid/profiles.json
+
+          (cd "${{ runner.temp }}/openmaid-src" && python3 -X utf8 tools/opcodes_build.py --build)
+          dotnet test "${{ runner.temp }}/openmaid-src/android/tests/Ome.Android.Tests.csproj" -c Release
+
+      - name: 安装 Android SDK 组件、.NET android 工作负载与 Godot 4.7 .NET
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends nasm curl unzip xz-utils
+          dotnet workload install android
+
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" \
+            "build-tools;36.1.0" \
+            "ndk;29.0.14206865" >/dev/null
+
+          GODOT_ROOT="${{ runner.temp }}/godot-4.7-mono"
+          mkdir -p "$GODOT_ROOT/editor_data/export_templates"
+          curl -fL --retry 3 -o "${{ runner.temp }}/godot.zip" \
+            "https://github.com/godotengine/godot-builds/releases/download/4.7-stable/Godot_v4.7-stable_mono_linux_x86_64.zip"
+          echo "69e855001e34b108eb8124ff1eae8445026b2a30a83b6e6314f705ae963d0fe1  ${{ runner.temp }}/godot.zip" | sha256sum -c -
+          unzip -oq "${{ runner.temp }}/godot.zip" -d "$GODOT_ROOT"
+          mv "$GODOT_ROOT"/Godot_v4.7-stable_mono_linux.x86_64 "$GODOT_ROOT/godot"
+          chmod +x "$GODOT_ROOT/godot"
+          touch "$GODOT_ROOT/_sc_"
+
+          curl -fL --retry 3 -o "${{ runner.temp }}/templates.tpz" \
+            "https://github.com/godotengine/godot-builds/releases/download/4.7-stable/Godot_v4.7-stable_mono_export_templates.tpz"
+          echo "4c02a0b99ad9c5bc243c2e79468628db3df89350d9db8fc995988f69d126e069  ${{ runner.temp }}/templates.tpz" | sha256sum -c -
+          mkdir -p "${{ runner.temp }}/tpl-extract"
+          unzip -oq "${{ runner.temp }}/templates.tpz" "templates/android_source.zip" -d "${{ runner.temp }}/tpl-extract"
+          mkdir -p "$GODOT_ROOT/editor_data/export_templates/4.7.stable.mono"
+          mv "${{ runner.temp }}/tpl-extract/templates/android_source.zip" \
+            "$GODOT_ROOT/editor_data/export_templates/4.7.stable.mono/android_source.zip"
+
+          cat > "$GODOT_ROOT/editor_data/editor_settings-4.7.tres" <<EOF
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/java_sdk_path = "${JAVA_HOME}"
+          export/android/android_sdk_path = "${ANDROID_HOME}"
+          EOF
+          echo "OME_GODOT_CONSOLE=$GODOT_ROOT/godot" >> "$GITHUB_ENV"
+
+      - name: 构建并校验 Tyranor-Next-AGE 外置宿主 APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          USE_DEV_SIGNING: ${{ inputs.use_dev_signing }}
+        run: |
+          mkdir -p "${{ runner.temp }}/dist"
+          OUT_APK="${{ runner.temp }}/dist/Tyranor-Next-AGE.apk"
+          KS_PATH="${{ runner.temp }}/release.keystore"
+          trap 'rm -f "$KS_PATH"' EXIT
+
+          CONFIG="${{ inputs.configuration || 'Release' }}"
+          COMMON_ARGS=(
+            --skip-apply-patches
+            --configuration "$CONFIG"
+            --source "${{ runner.temp }}/openmaid-src"
+            --build-root "${{ runner.temp }}/openmaid-build"
+            --output-apk "$OUT_APK"
+          )
+
+          if [ "${{ steps.sync.outputs.is_release }}" = "true" ]; then
+            for var_name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+              if [ -z "${!var_name}" ]; then
+                echo "正式发版缺少必需签名 Secret：$var_name" >&2
+                exit 1
+              fi
+            done
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KS_PATH"
+            python3 tools/openmaid/build-apk.py "${COMMON_ARGS[@]}" \
+              --keystore "$KS_PATH" \
+              --store-pass "$ANDROID_KEYSTORE_PASSWORD" \
+              --key-alias "$ANDROID_KEY_ALIAS" \
+              --key-pass "$ANDROID_KEY_PASSWORD"
+          elif [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KS_PATH"
+            python3 tools/openmaid/build-apk.py "${COMMON_ARGS[@]}" \
+              --keystore "$KS_PATH" \
+              --store-pass "$ANDROID_KEYSTORE_PASSWORD" \
+              --key-alias "$ANDROID_KEY_ALIAS" \
+              --key-pass "$ANDROID_KEY_PASSWORD"
+          elif [ "$USE_DEV_SIGNING" = "true" ]; then
+            python3 tools/openmaid/build-apk.py "${COMMON_ARGS[@]}" --dev
+          else
+            echo "缺少 Release 签名 Secrets，拒绝产出未签名发布包" >&2
+            exit 1
+          fi
+
+          (cd "${{ runner.temp }}/dist" && sha256sum Tyranor-Next-AGE.apk > SHA256SUMS.txt)
+          cp LICENSE NOTICE.md "${{ runner.temp }}/dist/"
+          cp "${{ runner.temp }}/openmaid-src/LICENSE" "${{ runner.temp }}/dist/UPSTREAM-LICENSE"
+          cp "${{ runner.temp }}/openmaid-src/THIRD_PARTY_NOTICES.md" "${{ runner.temp }}/dist/UPSTREAM-THIRD-PARTY-NOTICES.md"
+          if [ -f "${{ runner.temp }}/openmaid-build/native-ffmpeg/logs/FFmpeg-LGPLv2.1.txt" ]; then
+            cp "${{ runner.temp }}/openmaid-build/native-ffmpeg/logs/FFmpeg-LGPLv2.1.txt" "${{ runner.temp }}/dist/"
+          fi
+          cp -r engine/openmaid/patches "${{ runner.temp }}/dist/patches"
+          tar -cJf "${{ runner.temp }}/dist/Tyranor-Next-AGE.licenses.tar.xz" -C "${{ runner.temp }}/dist" \
+            LICENSE NOTICE.md UPSTREAM-LICENSE UPSTREAM-THIRD-PARTY-NOTICES.md patches
+
+      - name: 回写上游同步锁定结果至 main 并对齐标签
+        id: commit_sync
+        if: steps.sync.outputs.is_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.sync.outputs.release_tag }}
+          NEW_COMMIT: ${{ steps.sync.outputs.new_commit }}
+          NEW_TAG: ${{ steps.sync.outputs.new_tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ -n "$(git status --porcelain -- engine/openmaid/source-lock.json engine/openmaid/profiles.json)" ]; then
+            mkdir -p "${{ runner.temp }}/sync-files"
+            cp engine/openmaid/source-lock.json engine/openmaid/profiles.json "${{ runner.temp }}/sync-files/"
+            git checkout -- engine/openmaid/source-lock.json engine/openmaid/profiles.json
+            git fetch origin main
+            git checkout -B main origin/main
+            cp "${{ runner.temp }}/sync-files/source-lock.json" engine/openmaid/source-lock.json
+            cp "${{ runner.temp }}/sync-files/profiles.json" engine/openmaid/profiles.json
+            if [ -n "$(git status --porcelain -- engine/openmaid/source-lock.json engine/openmaid/profiles.json)" ]; then
+              git add engine/openmaid/source-lock.json engine/openmaid/profiles.json
+              UPSTREAM_LABEL="${NEW_TAG:-${NEW_COMMIT:0:12}}"
+              git commit -m "chore(release): ${RELEASE_TAG} 同步 OpenMaidEngine 上游至 ${UPSTREAM_LABEL}"
+              git push origin HEAD:refs/heads/main
+            fi
+            git tag -f "$RELEASE_TAG" HEAD
+            git push -f origin "refs/tags/${RELEASE_TAG}"
+          else
+            HEAD_SHA="$(git rev-parse HEAD)"
+            REMOTE_TAG_SHA="$(git ls-remote origin "refs/tags/${RELEASE_TAG}^{}" | awk '{print $1}')"
+            if [ -z "$REMOTE_TAG_SHA" ]; then
+              REMOTE_TAG_SHA="$(git ls-remote origin "refs/tags/${RELEASE_TAG}" | awk '{print $1}')"
+            fi
+            if [ "$REMOTE_TAG_SHA" != "$HEAD_SHA" ]; then
+              git tag -f "$RELEASE_TAG" HEAD
+              git push -f origin "refs/tags/${RELEASE_TAG}"
+            fi
+          fi
+          echo "target_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: 生成 Release 说明
+        if: steps.sync.outputs.is_release == 'true'
+        env:
+          RELEASE_TAG: ${{ steps.sync.outputs.release_tag }}
+          OLD_COMMIT: ${{ steps.sync.outputs.old_commit }}
+          NEW_COMMIT: ${{ steps.sync.outputs.new_commit }}
+          NEW_TAG: ${{ steps.sync.outputs.new_tag }}
+          PATCH_COUNT: ${{ steps.sync.outputs.patch_count }}
+          PROFILE_COUNT: ${{ steps.sync.outputs.profile_count }}
+          VERSION_CODE: ${{ steps.sync.outputs.version_code }}
+          VERSION_NAME: ${{ steps.sync.outputs.version_name }}
+        run: |
+          cat > "${{ runner.temp }}/release-notes.md" <<EOF
+          ## Tyranor Next AGE ${RELEASE_TAG}
+
+          - **宿主包名**：\`com.tyranor.next.age\`（无桌面启动图标，仅接受 \`Tyranor-Next\` 显式调用并在独立 \`:game\` 进程运行）
+          - **宿主版本**：\`${VERSION_NAME}\`（\`versionCode=${VERSION_CODE}\`）
+          - **同步上游**（\`OpenMaid/OpenMaidEngine\`）：\`${NEW_COMMIT}\`（${NEW_TAG:-无标签}，上一锁定提交 \`${OLD_COMMIT:0:12}\`）
+          - **上游补丁系列**：${PATCH_COUNT} 个经 SHA-256 校验的补丁
+          - **内嵌识别目录**：${PROFILE_COUNT} 个内置 AGE/SYS4 Profile（支持 \`SYS4INI.BIN\` 通用匹配）
+          EOF
+
+      - name: 上传构建产物与许可证清单
+        uses: actions/upload-artifact@v4
+        with:
+          name: tyranor-next-age-apk
+          path: ${{ runner.temp }}/dist/*
+
+      - name: 发布 GitHub Release
+        if: steps.sync.outputs.is_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.sync.outputs.release_tag }}
+          target_commitish: ${{ steps.commit_sync.outputs.target_sha }}
+          name: "Tyranor Next AGE ${{ steps.sync.outputs.release_tag }}"
+          body_path: ${{ runner.temp }}/release-notes.md
+          files: |
+            ${{ runner.temp }}/dist/Tyranor-Next-AGE.apk
+            ${{ runner.temp }}/dist/SHA256SUMS.txt
+            ${{ runner.temp }}/dist/Tyranor-Next-AGE.licenses.tar.xz
+          generate_release_notes: true
+          make_latest: true

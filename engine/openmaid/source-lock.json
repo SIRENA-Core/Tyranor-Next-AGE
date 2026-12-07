@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "engine": "openmaid",
+  "upstream": {
+    "repo": "https://github.com/OpenMaid/OpenMaidEngine.git",
+    "branch": "develop",
+    "commit": "eca38ffeeca50c4ff8fa4426520504d40c4ace9a",
+    "tag": "v0.14.0",
+    "license": "MIT"
+  },
+  "patches": {
+    "dir": "engine/openmaid/patches",
+    "seriesFile": "engine/openmaid/patches/series",
+    "series": [
+      {
+        "file": "0001-tyn-add-Android-hosting-library-save-recovery-and-Ch.patch",
+        "sha256": "5829fe8d5353ad2ad9feb51244e8d535ac4410434d9024ecbd739de2e70675b9"
+      },
+      {
+        "file": "0002-tyn-add-standalone-Android-Godot-runtime-UI-overlays.patch",
+        "sha256": "fa273ec6b0f37ade4486a7dd79b90d1c279c85ef32027785c1549c04f6770f3e"
+      },
+      {
+        "file": "0003-tyn-add-Android-SAF-plugin-and-dual-ABI-FFmpeg-build.patch",
+        "sha256": "4b20382ac5c565e27426b78ed3cc8001ce333138b16f956feefb706786c40509"
+      },
+      {
+        "file": "0004-tyn-add-Android-unit-tests-and-isolated-APK-export-t.patch",
+        "sha256": "ed61e32171e27578de965d83ca3f6b3acc7b968224634fc6812dd41557cf751f"
+      }
+    ]
+  },
+  "host": {
+    "packageName": "com.tyranor.next.age",
+    "launchActivity": "com.tyranor.next.age.AgeLaunchActivity",
+    "runtimeActivity": "com.tyranor.next.age.TyranorAgeActivity",
+    "launchAction": "com.tyranor.next.action.LAUNCH_AGE",
+    "minSdk": 24,
+    "targetSdk": 36,
+    "versionCode": 1,
+    "versionName": "0.1.0",
+    "dotNetVersion": "10.0",
+    "godotVersion": "4.7.stable.mono"
+  },
+  "catalog": {
+    "sourceDir": "engine/Ome.Engine/Profiles",
+    "outputPath": "engine/openmaid/profiles.json",
+    "assetPath": "assets/tyn/profiles.json"
+  },
+  "android": {
+    "abis": [
+      "arm64-v8a",
+      "x86_64"
+    ],
+    "ndk": "29.0.14206865",
+    "buildTools": "36.1.0",
+    "ffmpegAbi": 4,
+    "pageSize": 16384
+  }
+}

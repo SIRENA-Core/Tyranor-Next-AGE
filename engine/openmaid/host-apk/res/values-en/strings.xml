@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <string name="tyn_app_name">Tyranor Next · AGE</string>
+  <string name="tyn_err_title">Unable to Start AGE Game</string>
+  <string name="tyn_err_invalid_request">Invalid launch request: %1$s</string>
+  <string name="tyn_err_storage_permission">All files access permission is required to read the game folder from external storage. The game will launch once granted.</string>
+  <string name="tyn_err_open_failed">Failed to prepare game runtime: %1$s</string>
+  <string name="tyn_btn_grant_permission">Grant Permission</string>
+  <string name="tyn_btn_close">Close</string>
+</resources>
