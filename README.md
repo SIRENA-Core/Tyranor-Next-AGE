@@ -57,7 +57,41 @@ Tyranor-Next-AGE/
 ## 游戏识别目录
 
 - [`tools/openmaid/export-catalog.py`](tools/openmaid/export-catalog.py) 从上游 `engine/Ome.Engine/Profiles/*.json` 提取 **13 个内置 Profile** 与 `S4IC*` 目录头映射生成 [`engine/openmaid/profiles.json`](engine/openmaid/profiles.json)，打包至 APK `assets/tyn/profiles.json`。
-- 运行时与扫描均支持任意包含 `SYS4INI.BIN`（忽略大小写）的目录识别，不会局限于特定目录名。
+- 运行时与扫描均支持任意包含 `SYS4INI.BIN`（忽略大小写）的目录识别，不会局限于特定目录名；未命中内置 13 作品但同目录存在 `S4IC` 头 `SYS4INI.BIN` 与 `.alf` 封包的游戏也可由 `Tyranor-Next` 识别并在通用路径尝试运行。
+
+## 已测试可游玩游戏与引擎支持清单
+
+按验证层级区分：**Android 实测可游玩**指已在 Android / MuMu 模拟器实机环境完成启动并推进至游玩/存读档流程；**P3 / M3 引擎完整支持**指上游 `OpenMaidEngine`（当前锁定 [`v0.14.0`](https://github.com/OpenMaid/OpenMaidEngine/tree/v0.14.0)）已实现该作脚本全部指令并具备完整存档兼容与 `drive` 自动化场景回归（桌面端实测对照，部分作品尚待补齐 Android 端实测）。
+
+### Android 端实测可游玩（5 部，含多种汉化形态）
+
+| 作品（中文 / 原名） | Profile ID | 目录头 / ABI（引擎版本） | 测试环境 | 已实测通过内容与备注 |
+| :--- | :--- | :--- | :--- | :--- |
+| 神采炼金大师<br>（神採りアルケミーマイスター） | `kamidori` | `S4IC433` / `SYS4433`<br>（AGE `4.33G`） | `Tyranor-Next` + 宿主 APK<br>（MuMu Android 12） | SAF 扫描入库并由 TYN 拉起；Logo/OP 视频播放、标题与开新游戏、内置 GBK 汉化文本正常渲染、立绘/工坊/系统菜单切换、手动存档写入（`SAVE00.DAT` / `SAVE00.STH` / `RT.DAT` / `SAVE.DAT`）及退出返回 TYN。 |
+| 魔导巧壳 ～暗之月女神在导国咏唱～<br>（魔導巧殻 ～闇の月女神は導国で詠う～） | `koukaku` | `S4IC443` / `SYS4443`<br>（AGE `4.43B`） | `Tyranor-Next` + 宿主 APK<br>（MuMu Android 12） | SAF 扫描入库并由 TYN 拉起；Logo/OP 视频播放、标题与开新游戏、事件 CG 与立绘 Cut-in、对话推进、环形右键菜单及退出返回 TYN。注：基于 Win32 `ZodGame.DLL` 的 V3 外挂汉化在 Android 端自动回退原版 v1.03 日文脚本运行；需配合 `ome-text/` 外部文本包或内嵌脚本汉化以显示中文。 |
+| 创刻的动脉<br>（創刻のアテリアル） | `arterial` | `S4IC438` / `SYS4438`<br>（AGE `4.38D`） | Android 宿主<br>（MuMu Android 12，`1024×576`） | 覆盖日文原版、内置 GBK 汉化（`chs-arterial`）及外部 `ome-text/` 文本包多目录并存隔离；`LOGO.MPG` / `OP.MPG` / `PRO.MPG` 等音视频播放与跳过、中/日文对话、历史记录（Backlog）、环形菜单、状态界面、工具栏隐藏/恢复、存档写入与跨版本读档（`SAVE00.DAT`）。 |
+| 战女神 ZERO<br>（戦女神ZERO） | `bg0` | `S4IC415` / `SYS4415`<br>（AGE `4.15D`） | Android 宿主<br>（MuMu Android 12，`800×600`） | `LOGO.AGF` / `OP.AGF` 及战斗特效 `.AGF` 音视频播放、标题、对话与自动推进、历史记录、地图操作、完整战斗与战后结算、SAF 授权与断电/强杀恢复及存档写入读取（`SAVE.DAT` / `RT.DAT` / `SAVE00.DAT` / `SAVE00.STH`）。 |
+| 战女神 VERITA<br>（戦女神VERITA） | `verita` | `S4IC424` / `SYS4424`<br>（AGE `4.24N`） | Android 宿主<br>（MuMu Android 12，`1024×576`） | `LOGO.AGF` / `OP.AGF` 播放及跳过/重播、标题、开新游戏、对话推进、历史记录、环形右键菜单、存读档确认与存档恢复、工具栏隐藏及退出确认。 |
+
+### 全部 13 部内置支持作品总表（`OpenMaidEngine` P3 / M3）
+
+上游所有内置作品均已达到 **Play `P3 (complete)`**（全指令覆盖 + 存档读写兼容）与 **Modding `M3 (base mod)`** 标准，并附有自动化场景回归测试（`tools/drive/scenarios/`）：
+
+| # | Profile ID | 作品名称（日文 / 英文） | `S4IC` / `SYS4`（引擎） | 引擎级支持 | 自动化回归与实测情况 | Android 端状态 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | `bg0` | 戦女神ZERO<br>（Ikusa Megami ZERO） | `S4IC415` / `SYS4415`（`4.15D`） | `P3` / `M3` | `bg0` 4 组自动化场景 + Android 含战斗/断电恢复专项回归 | **Android 实测可玩** |
+| 2 | `himegari` | 姫狩りダンジョンマイスター<br>（Himegari Dungeon Meister） | `S4IC422` / `SYS4422`（`4.24J`） | `P3` / `M3` | `himegari` 25 组自动化场景（开场、UI、特效、快捷键、存读档等） | 引擎已支持，待 Android 实测 |
+| 3 | `verita` | 戦女神VERITA<br>（Ikusa Megami VERITA） | `S4IC424` / `SYS4424`（`4.24N`） | `P3` / `M3` | `verita` 2 组自动化场景 + Android 启动/视频/菜单/存读档验证 | **Android 实测可玩** |
+| 4 | `kamidori` | 神採りアルケミーマイスター<br>（Kamidori Alchemy Meister） | `S4IC433` / `SYS4433`（`4.33G`） | `P3` / `M3` | `kamidori` 6 组场景 + 多章实机对比扫描（Sweep）+ TYN 联动验证 | **Android 实测可玩** |
+| 5 | `arterial` | 創刻のアテリアル<br>（Soukoku no Arterial） | `S4IC438` / `SYS4438`（`4.38D`） | `P3` / `M3` | `arterial` 6 组自动化场景 + Android 日文/GBK汉化/`ome-text` 验证 | **Android 实测可玩** |
+| 6 | `koukaku` | 魔導巧殻 ～闇の月女神は導国で詠う～<br>（Madou Koukaku） | `S4IC443` / `SYS4443`（`4.43B`） | `P3` / `M3` | `koukaku` 5 组自动化场景 + TYN 联动与原生脚本运行验证 | **Android 实测可玩** |
+| 7 | `ladea` | 天秤のLa DEA。 ～戦女神MEMORIA～<br>（Tenbin no La DEA） | `S4IC445` / `SYS4445`（`4.45D`） | `P3` / `M3` | `ladea` 6 组自动化场景（含序章、选项、字体、存读档） | 引擎已支持，待 Android 实测 |
+| 8 | `rhapsody` | 神のラプソディ<br>（Kami no Rhapsody） | `S4IC446` / `SYS4446`（`4.46E`） | `P3` / `M3` | `rhapsody` 4 组自动化场景（开场、选项、序章台词、存读档） | 引擎已支持，待 Android 实测 |
+| 9 | `sankai` | 珊海王の円環<br>（Sankaiou no Yubiwa） | `S4IC448` / `SYS4448`（`4.48I`） | `P3` / `M3` | `sankai` 5 组自动化场景（含教程、剧情开场、存读档） | 引擎已支持，待 Android 实测 |
+| 10 | `amayui` | 天結いキャッスルマイスター<br>（Amayui Castle Meister） | `S4IC450` / `SYS4450`（`4.60B`） | `P3` / `M3` | `amayui` 5 组自动化场景（含 Debug 战斗、开场、存读档） | 引擎已支持，待 Android 实测 |
+| 11 | `fuukan` | 封緘のグラセスタ<br>（Fuukan no Grasesta） | `S4IC472` / `SYS4472`（`4.72`） | `P3` / `M3` | `fuukan` 4 组自动化场景（开场、选项、序章台词、存读档） | 引擎已支持，待 Android 实测 |
+| 12 | `tenmei` | 天冥のコンキスタ<br>（Tenmei no Conquista） | `S4IC482` / `SYS4482`（`4.82J`） | `P3` / `M3` | `tenmei` 4 组自动化场景（开场、选项、序章台词、存读档） | 引擎已支持，待 Android 实测 |
+| 13 | `labyrinth` | 天結いラビリンスマイスター<br>（Amayui Labyrinth Meister） | `S4IC485` / `SYS4485`（`4.85Q`） | `P3` / `M3` | `labyrinth` 4 组自动化场景 + Live2D Cubism 3 验证 | 引擎已支持，待 Android 实测 |
 
 ## 本地构建与验证
 
