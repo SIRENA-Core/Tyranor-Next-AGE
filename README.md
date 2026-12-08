@@ -20,7 +20,7 @@ Tyranor-Next-AGE/
 ## 上游同步与补丁规则
 
 - **不拷贝上游源码**：本仓库不包含 `OpenMaidEngine` 源码，而是通过 [`engine/openmaid/source-lock.json`](engine/openmaid/source-lock.json) 锁定上游 `develop` 提交（当前为 [`eca38ffeeca5`](https://github.com/OpenMaid/OpenMaidEngine/tree/eca38ffeeca50c4ff8fa4426520504d40c4ace9a)，标签 `v0.14.0`，MIT 协议）。
-- **所有引擎与 Android 运行时新增/修改均以补丁维护**：当前全部 Android 实现（独立 `android/hosting`、`android/godot` 运行时、双 ABI FFmpeg 构建脚本、Godot SAF 插件、GBK/`ome-text` 汉化适配、断电存档容灾与 133 项专项单测）均以 `git format-patch` 补丁系列保存在 [`engine/openmaid/patches/`](engine/openmaid/patches/README.md)，每份补丁记录 SHA-256 于 `source-lock.json`。
+- **所有引擎与 Android 运行时新增/修改均以补丁维护**：当前全部 Android 实现（独立 `android/hosting`、`android/godot` 运行时、简体中文悬浮快捷栏与弹窗 UI、双 ABI FFmpeg 构建脚本、Godot SAF 插件、GBK/`ome-text` 汉化适配、断电存档容灾与 133 项专项单测）均以 `git format-patch` 补丁系列保存在 [`engine/openmaid/patches/`](engine/openmaid/patches/README.md)，每份补丁记录 SHA-256 于 `source-lock.json`。
 - **发版自动同步上游**：推送 `v*` 标签或通过 `Build OpenMaid Host APK` 工作流传入 `release_tag` 触发发版时，会自动调用 [`tools/openmaid/sync-upstream.py`](tools/openmaid/sync-upstream.py) 拉取 `OpenMaidEngine` 最新提交、重放补丁系列、刷新 `profiles.json` 与 `source-lock.json` 并发布 [`Tyranor-Next-AGE.apk`](../../releases/latest/download/Tyranor-Next-AGE.apk)。
 
 ## 与 Tyranor-Next 的启动契约
@@ -67,7 +67,7 @@ Tyranor-Next-AGE/
 
 | 作品（中文 / 原名） | Profile ID | 目录头 / ABI（引擎版本） | 测试环境 | 已实测通过内容与备注 |
 | :--- | :--- | :--- | :--- | :--- |
-| 神采炼金大师<br>（神採りアルケミーマイスター） | `kamidori` | `S4IC433` / `SYS4433`<br>（AGE `4.33G`） | `Tyranor-Next` + 宿主 APK<br>（MuMu Android 12） | SAF 扫描入库并由 TYN 拉起；Logo/OP 视频播放、标题与开新游戏、内置 GBK 汉化文本正常渲染、立绘/工坊/系统菜单切换、手动存档写入（`SAVE00.DAT` / `SAVE00.STH` / `RT.DAT` / `SAVE.DAT`）及退出返回 TYN。 |
+| 神采炼金大师<br>（神採りアルケミーマイスター） | `kamidori` | `S4IC433` / `SYS4433`<br>（AGE `4.33G`） | `Tyranor-Next` + 宿主 APK<br>（MuMu Android 12 / 真机 `arm64-v8a`） | SAF 扫描与真机目录入库并由 TYN 拉起；Logo/OP 视频播放、标题与开新游戏、内置 GBK 汉化文本正常渲染、中文悬浮快捷栏与菜单/截图交互、立绘/工坊/系统菜单切换、手动存档写入（`SAVE00.DAT` / `SAVE00.STH` / `RT.DAT` / `SAVE.DAT`）、强杀冷重启 `Load Data` 读档恢复及退出返回 TYN。 |
 | 魔导巧壳 ～暗之月女神在导国咏唱～<br>（魔導巧殻 ～闇の月女神は導国で詠う～） | `koukaku` | `S4IC443` / `SYS4443`<br>（AGE `4.43B`） | `Tyranor-Next` + 宿主 APK<br>（MuMu Android 12） | SAF 扫描入库并由 TYN 拉起；Logo/OP 视频播放、标题与开新游戏、事件 CG 与立绘 Cut-in、对话推进、环形右键菜单及退出返回 TYN。注：基于 Win32 `ZodGame.DLL` 的 V3 外挂汉化在 Android 端自动回退原版 v1.03 日文脚本运行；需配合 `ome-text/` 外部文本包或内嵌脚本汉化以显示中文。 |
 | 创刻的动脉<br>（創刻のアテリアル） | `arterial` | `S4IC438` / `SYS4438`<br>（AGE `4.38D`） | Android 宿主<br>（MuMu Android 12，`1024×576`） | 覆盖日文原版、内置 GBK 汉化（`chs-arterial`）及外部 `ome-text/` 文本包多目录并存隔离；`LOGO.MPG` / `OP.MPG` / `PRO.MPG` 等音视频播放与跳过、中/日文对话、历史记录（Backlog）、环形菜单、状态界面、工具栏隐藏/恢复、存档写入与跨版本读档（`SAVE00.DAT`）。 |
 | 战女神 ZERO<br>（戦女神ZERO） | `bg0` | `S4IC415` / `SYS4415`<br>（AGE `4.15D`） | Android 宿主<br>（MuMu Android 12，`800×600`） | `LOGO.AGF` / `OP.AGF` 及战斗特效 `.AGF` 音视频播放、标题、对话与自动推进、历史记录、地图操作、完整战斗与战后结算、SAF 授权与断电/强杀恢复及存档写入读取（`SAVE.DAT` / `RT.DAT` / `SAVE00.DAT` / `SAVE00.STH`）。 |

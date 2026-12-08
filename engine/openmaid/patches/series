@@ -3,3 +3,4 @@
 0002-tyn-add-standalone-Android-Godot-runtime-UI-overlays.patch
 0003-tyn-add-Android-SAF-plugin-and-dual-ABI-FFmpeg-build.patch
 0004-tyn-add-Android-unit-tests-and-isolated-APK-export-t.patch
+0005-tyn-localize-Android-runtime-UI-overlays-and-dialogs.patch

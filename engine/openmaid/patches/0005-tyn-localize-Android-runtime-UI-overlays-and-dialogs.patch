@@ -1,0 +1,326 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E5=8F=81=E6=9F=92?=
+ <70445143+yuukana1@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 21:21:11 -0800
+Subject: [PATCH] tyn: localize Android runtime UI overlays and dialogs to
+ Chinese
+
+
+diff --git a/android/godot/AndroidDialogs.cs b/android/godot/AndroidDialogs.cs
+index a9d66b0c777d0f97dd44cc8a8bd87651385f7052..28f3896b4607cdc298fad596154867c52a90e197 100644
+--- a/android/godot/AndroidDialogs.cs
++++ b/android/godot/AndroidDialogs.cs
+@@ -19,28 +19,28 @@ public partial class AndroidMain : IShellDialogs
+         ClearInputSilently();
+         _waits?.SetFrontendModalHold(true);
+         _exitHold = true;
+-        var choices = new List<(string Label, Action Answer)> { ("Quit", () => Finish(0)) };
+-        if (_vm != null) choices.Add(("Return to title", () => _vm?.RequestRootReload()));
+-        choices.Add(("Cancel", () => { }));
+-        ShowDialog("Game menu", "Exit OpenMaidEngine?", choices, cancel: () => { });
++        var choices = new List<(string Label, Action Answer)> { ("退出游戏", () => Finish(0)) };
++        if (_vm != null) choices.Add(("返回标题", () => _vm?.RequestRootReload()));
++        choices.Add(("取消", () => { }));
++        ShowDialog("游戏菜单", "确定要退出游戏吗？", choices, cancel: () => { });
+     }
+ 
+     void IShellDialogs.ShowDiagnostic(DiagnosticBox box)
+         => _dialogRequests.Enqueue((box, () => ShowDialog(box.Message.Caption, box.Message.Text,
+-                                                           [("OK", box.Close)], box.Close)));
++                                                           [("确定", box.Close)], box.Close)));
+ 
+     void IShellDialogs.ShowScriptError(ScriptErrorBox box)
+         => _dialogRequests.Enqueue((box, () =>
+         {
+             void Abort() => box.Answer(ScriptErrorChoice.Abort);
+             ShowDialog(box.Message.Caption, box.Message.Text,
+-                       [("Abort", Abort), ("Retry", () => box.Answer(ScriptErrorChoice.Retry)),
+-                        ("Ignore", () => box.Answer(ScriptErrorChoice.Ignore))], Abort);
++                       [("中止", Abort), ("重试", () => box.Answer(ScriptErrorChoice.Retry)),
++                        ("忽略", () => box.Answer(ScriptErrorChoice.Ignore))], Abort);
+         }));
+ 
+     void IShellDialogs.ShowSaveNeeds(SaveNeedsBox box)
+-        => _dialogRequests.Enqueue((box, () => ShowDialog("Save needs mods", MissingSaveMod.Describe(box.Mods),
+-            [("Load", () => box.Answer(true)), ("Cancel", () => box.Answer(false))], () => box.Answer(false))));
++        => _dialogRequests.Enqueue((box, () => ShowDialog("存档需要启用 Mod", MissingSaveMod.Describe(box.Mods),
++            [("仍然读取", () => box.Answer(true)), ("取消", () => box.Answer(false))], () => box.Answer(false))));
+ 
+     void IShellDialogs.ShowTextEntry(NativeTextEntry entry)
+         => _dialogRequests.Enqueue((entry, () =>
+@@ -50,10 +50,10 @@ public partial class AndroidMain : IShellDialogs
+                 Text = entry.Request.InitialText,
+                 MaxLength = entry.Request.MaxCharacters ?? 0,
+             };
+-            edit.AddThemeFontOverride("font", ShellAssets.Font);
++            edit.AddThemeFontOverride("font", UiFont());
+             edit.AddThemeFontSizeOverride("font_size", InterfacePixels(20));
+             void Cancel() => entry.Answer(false, entry.Request.CurrentText);
+-            ShowDialog("Enter a name", "", [("OK", () => entry.Answer(true, edit.Text)), ("Cancel", Cancel)],
++            ShowDialog("请输入名称", "", [("确定", () => entry.Answer(true, edit.Text)), ("取消", Cancel)],
+                        Cancel, edit);
+             edit.GrabFocus();
+         }));
+@@ -102,6 +102,7 @@ public partial class AndroidMain : IShellDialogs
+         foreach (var (label, answer) in choices)
+         {
+             var button = new Button { Text = label, CustomMinimumSize = new Vector2(0, InterfacePixels(50)) };
++            button.AddThemeFontOverride("font", UiFont());
+             button.AddThemeFontSizeOverride("font_size", InterfacePixels(18));
+             row.AddChild(button);
+             button.Pressed += () => { CloseDialog(); answer(); };
+@@ -118,7 +119,7 @@ public partial class AndroidMain : IShellDialogs
+             SizeFlagsHorizontal = SizeFlags.ExpandFill,
+             AutowrapMode = TextServer.AutowrapMode.WordSmart,
+         };
+-        label.AddThemeFontOverride("font", ShellAssets.Font);
++        label.AddThemeFontOverride("font", UiFont());
+         label.AddThemeFontSizeOverride("font_size", InterfacePixels(fontSize));
+         parent.AddChild(label);
+     }
+diff --git a/android/godot/AndroidGameSession.cs b/android/godot/AndroidGameSession.cs
+index 03dee2d9cfd2ecc23511c6b2e7c6b5fb0bda3c80..d13506b7961cf1f8787b0f2b495d9dab19ff25cc 100644
+--- a/android/godot/AndroidGameSession.cs
++++ b/android/godot/AndroidGameSession.cs
+@@ -201,9 +201,9 @@ public partial class AndroidMain
+         _loggedPages = 0;
+         if (!persistence.WritesEnabled)
+         {
+-            string reason = persistence.ReadOnlyReason ?? "The active game profile disables save writes.";
++            string reason = persistence.ReadOnlyReason ?? "当前游戏配置禁用了存档写入。";
+             GD.PushWarning($"[android-save] Read-only: {reason}");
+-            ShowDialog("Save storage is read-only", reason, [("OK", () => { })], () => { });
++            ShowDialog("存档目录为只读状态", reason, [("确定", () => { })], () => { });
+         }
+         _engineThread = new Thread(() =>
+         {
+@@ -264,7 +264,7 @@ public partial class AndroidMain
+         {
+             if (_vmFailure != null) StartupFailed(_vmFailure);
+             else if (_vm?.HaltReason is "exit-request" or "exit") Finish(0);
+-            else StartupFailed(new InvalidOperationException($"The game stopped: {_vm?.HaltReason}"));
++            else StartupFailed(new InvalidOperationException($"游戏已停止运行：{_vm?.HaltReason}"));
+             return;
+         }
+ 
+diff --git a/android/godot/AndroidLibraryOverlay.cs b/android/godot/AndroidLibraryOverlay.cs
+index 799fc2a42440ad8b127402dbbc3d90d019641e10..2ab0b6f867c6408d92b6e0c6da49a4f15acd1fe7 100644
+--- a/android/godot/AndroidLibraryOverlay.cs
++++ b/android/godot/AndroidLibraryOverlay.cs
+@@ -53,7 +53,7 @@ public partial class AndroidLibraryOverlay : PanelContainer
+             ContentMarginTop = fontSize / 2, ContentMarginBottom = fontSize / 2,
+         };
+         AddThemeStyleboxOverride("panel", style);
+-        Theme = new Theme { DefaultFont = ShellAssets.Font, DefaultFontSize = fontSize };
++        Theme = new Theme { DefaultFont = AndroidMain.UiFont(), DefaultFontSize = fontSize };
+         Theme.SetConstant("h_separation", "HFlowContainer", fontSize / 2);
+         Theme.SetConstant("v_separation", "HFlowContainer", fontSize / 3);
+         AddChild(layout);
+diff --git a/android/godot/AndroidMain.LibraryHooks.cs b/android/godot/AndroidMain.LibraryHooks.cs
+index 4c1b24ea4264179c3135b393a1b54f32705b1199..0822ebbba06213e568fa3c4c72090078745119fd 100644
+--- a/android/godot/AndroidMain.LibraryHooks.cs
++++ b/android/godot/AndroidMain.LibraryHooks.cs
+@@ -101,7 +101,7 @@ public partial class AndroidMain
+     {
+         if (_safLibrary == null) return;
+         var button = new Button { Text = "游戏库", CustomMinimumSize = new Vector2(0, InterfacePixels(52)) };
+-        button.AddThemeFontOverride("font", ShellAssets.Font);
++        button.AddThemeFontOverride("font", UiFont());
+         button.Pressed += ShowSafLibrary;
+         layout.AddChild(button);
+     }
+diff --git a/android/godot/AndroidMain.cs b/android/godot/AndroidMain.cs
+index 5c362d8efcce80b9a6256653e4ff6a08cbdf9033..a23ae9a94fe7a4e45e6dc8fd2e8893d887312357 100644
+--- a/android/godot/AndroidMain.cs
++++ b/android/godot/AndroidMain.cs
+@@ -18,6 +18,7 @@ public partial class AndroidMain : Control
+ 
+     public override void _Ready()
+     {
++        Theme = new Theme { DefaultFont = UiFont() };
+         GetTree().QuitOnGoBack = false;
+         GetTree().Root.GuiEmbedSubwindows = true;
+         Resized += LayoutGame;
+@@ -25,12 +26,27 @@ public partial class AndroidMain : Control
+         BeginScan();
+     }
+ 
++    private static Font? _uiFont;
++
++    internal static Font UiFont()
++    {
++        if (_uiFont != null) return _uiFont;
++        var font = new SystemFont
++        {
++            FontNames = ["Noto Sans CJK SC", "Noto Sans SC", "Droid Sans Fallback", "sans-serif"],
++            Antialiasing = TextServer.FontAntialiasing.Gray,
++            Hinting = TextServer.Hinting.Light,
++            Fallbacks = [ShellAssets.Font],
++        };
++        return _uiFont = font;
++    }
++
+     private void BeginScan()
+     {
+         if (_scan != null || _exiting) return;
+         StopSession();
+         _scanResults.Clear();
+-        ShowStartupPage("Looking for game files…");
++        ShowStartupPage("正在查找游戏文件…");
+         string[] args = OS.GetCmdlineUserArgs();
+ 
+         try
+@@ -80,7 +96,7 @@ public partial class AndroidMain : Control
+         try
+         {
+             AndroidGameInstall install = completed.GetAwaiter().GetResult()
+-                ?? throw new DirectoryNotFoundException("No readable game installation was found.");
++                ?? throw new DirectoryNotFoundException("未找到可读取的游戏目录。");
+             StartSession(install, _config);
+             CloseStartupPage();
+             RefreshGuiTouch();
+@@ -111,7 +127,7 @@ public partial class AndroidMain : Control
+         }
+         catch (Exception error) when (error is JsonException or IOException or UnauthorizedAccessException)
+         {
+-            throw new InvalidDataException($"{LaunchConfig}: {error.Message} Edit or remove this file and retry.", error);
++            throw new InvalidDataException($"{LaunchConfig} 解析失败：{error.Message}，请修改或删除后重试。", error);
+         }
+     }
+ 
+@@ -132,7 +148,7 @@ public partial class AndroidMain : Control
+         }
+         catch (Exception error)
+         {
+-            _scanResults.Add($"App-specific external storage\n  {error.Message}");
++            _scanResults.Add($"应用专属外部存储\n  {error.Message}");
+             return null;
+         }
+     }
+@@ -157,16 +173,16 @@ public partial class AndroidMain : Control
+         }
+         if (_config.TynHost)
+         {
+-            string checkedRoots = _scanResults.Count == 0 ? "" : "\n\nChecked locations\n" + string.Join("\n\n", _scanResults);
++            string checkedRoots = _scanResults.Count == 0 ? "" : "\n\n已检查路径\n" + string.Join("\n\n", _scanResults);
+             ShowStartupPage($"{error.Message}{checkedRoots}", canRetry: false, canClose: true);
+             return;
+         }
+-        string destination = _installDestination ?? "the app-specific external files directory under games";
++        string destination = _installDestination ?? "应用专属外部存储下的 games 目录";
+         string help = _packageChecked
+-            ? "Copy the whole installed game folder (the one holding SYS4INI.BIN) into /sdcard/Download/OME/, "
+-              + $"or, if Android denies access there, into:\n{destination}"
+-            : "Reinstall the Android Debug APK to restore the packaged runtime resources.";
+-        string checkedRootsFallback = _scanResults.Count == 0 ? "" : "\n\nChecked locations\n" + string.Join("\n\n", _scanResults);
++            ? "请将包含 SYS4INI.BIN 的完整游戏目录复制到 /sdcard/Download/OME/，如系统限制访问也可放入：\n"
++              + destination
++            : "请重新安装宿主 APK 以恢复内置运行资源。";
++        string checkedRootsFallback = _scanResults.Count == 0 ? "" : "\n\n已检查路径\n" + string.Join("\n\n", _scanResults);
+         ShowStartupPage($"{error.Message}\n\n{help}{checkedRootsFallback}", canRetry: true);
+     }
+ 
+@@ -184,7 +200,8 @@ public partial class AndroidMain : Control
+             margin.AddThemeConstantOverride("margin_" + edge, InterfacePixels(24));
+         var layout = new VBoxContainer();
+         margin.AddChild(layout);
+-        var heading = new Label { Text = canRetry ? "OpenMaidEngine could not start" : "OpenMaidEngine" };
++        var heading = new Label { Text = canRetry ? "OpenMaidEngine 无法启动" : "OpenMaidEngine" };
++        heading.AddThemeFontOverride("font", UiFont());
+         heading.AddThemeFontSizeOverride("font_size", InterfacePixels(28));
+         layout.AddChild(heading);
+         var scroll = new ScrollContainer
+@@ -199,13 +216,14 @@ public partial class AndroidMain : Control
+             SizeFlagsHorizontal = SizeFlags.ExpandFill,
+             AutowrapMode = TextServer.AutowrapMode.WordSmart,
+         };
+-        text.AddThemeFontOverride("font", ShellAssets.Font);
++        text.AddThemeFontOverride("font", UiFont());
+         text.AddThemeFontSizeOverride("font_size", InterfacePixels(20));
+         scroll.AddChild(text);
+         if (canRetry)
+         {
+-            var retry = new Button { Text = "Retry scan", SizeFlagsHorizontal = SizeFlags.ShrinkBegin };
++            var retry = new Button { Text = "重新扫描", SizeFlagsHorizontal = SizeFlags.ShrinkBegin };
+             retry.CustomMinimumSize = new Vector2(InterfacePixels(144), InterfacePixels(52));
++            retry.AddThemeFontOverride("font", UiFont());
+             retry.AddThemeFontSizeOverride("font_size", InterfacePixels(20));
+             retry.Pressed += BeginScan;
+             layout.AddChild(retry);
+@@ -213,8 +231,9 @@ public partial class AndroidMain : Control
+         }
+         else if (canClose)
+         {
+-            var close = new Button { Text = "Close", SizeFlagsHorizontal = SizeFlags.ShrinkBegin };
++            var close = new Button { Text = "关闭", SizeFlagsHorizontal = SizeFlags.ShrinkBegin };
+             close.CustomMinimumSize = new Vector2(InterfacePixels(144), InterfacePixels(52));
++            close.AddThemeFontOverride("font", UiFont());
+             close.AddThemeFontSizeOverride("font_size", InterfacePixels(20));
+             close.Pressed += () => Finish(1);
+             layout.AddChild(close);
+diff --git a/android/godot/AndroidScreenshots.cs b/android/godot/AndroidScreenshots.cs
+index bbc255c17c6bc3eb41e19fb29885ceb33edae11d..f1df5ebaeb6879d6c308b42232c4e20c33ef1d30 100644
+--- a/android/godot/AndroidScreenshots.cs
++++ b/android/godot/AndroidScreenshots.cs
+@@ -12,16 +12,16 @@ public partial class AndroidMain
+             string name = $"{DateTime.UtcNow:yyyyMMdd-HHmmss-fff}-{Time.GetTicksMsec()}.png";
+             string path = $"{folder}/{name}";
+             using Image image = _gameViewport.GetTexture().GetImage();
+-            if (image.IsEmpty()) throw new IOException("The game has not rendered a frame.");
++            if (image.IsEmpty()) throw new IOException("游戏尚未渲染画面，无法截图。");
+             Error error = image.SavePng(path);
+             if (error != Error.Ok) throw new IOException(error.ToString());
+             GD.Print($"[android-screenshot] {path}");
+-            ShowScreenshotNotice("Screenshot saved");
++            ShowScreenshotNotice("截图已保存");
+         }
+         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+         {
+             GD.PushWarning($"[android-screenshot] {error.Message}");
+-            ShowScreenshotNotice("Screenshot failed");
++            ShowScreenshotNotice("截图保存失败");
+         }
+     }
+ 
+@@ -34,6 +34,7 @@ public partial class AndroidMain
+             MouseFilter = MouseFilterEnum.Ignore,
+             ZIndex = 10,
+         };
++        toast.AddThemeFontOverride("font", UiFont());
+         toast.AddThemeFontSizeOverride("font_size", InterfacePixels(20));
+         toast.AddThemeConstantOverride("outline_size", 6);
+         AddChild(toast);
+diff --git a/android/godot/AndroidTouchOverlay.cs b/android/godot/AndroidTouchOverlay.cs
+index 71d7da71b020fbb106434bfc50fb2111a874bd57..f6702cb4cd33cbb5420133b1cbaac99224b2adb6 100644
+--- a/android/godot/AndroidTouchOverlay.cs
++++ b/android/godot/AndroidTouchOverlay.cs
+@@ -21,9 +21,9 @@ public partial class AndroidMain
+         _touchOverlay.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+         foreach ((Shortcut action, string label) in new (Shortcut, string)[]
+         {
+-            (Shortcut.Cancel, "R-Click"), (Shortcut.Menu, "Menu"), (Shortcut.Log, "Log"),
+-            (Shortcut.Auto, "Auto"), (Shortcut.Skip, "Skip"), (Shortcut.Screenshot, "Shot"),
+-            (Shortcut.Library, "Library"), (Shortcut.Toggle, "Hide"),
++            (Shortcut.Cancel, "右键"), (Shortcut.Menu, "菜单"), (Shortcut.Log, "历史"),
++            (Shortcut.Auto, "自动"), (Shortcut.Skip, "快进"), (Shortcut.Screenshot, "截图"),
++            (Shortcut.Library, "游戏库"), (Shortcut.Toggle, "隐藏"),
+         })
+         {
+             if (action == Shortcut.Library && (_safLibrary == null || _config.TynHost)) continue;
+@@ -36,6 +36,7 @@ public partial class AndroidMain
+                 ClipText = true,
+                 Modulate = new Color(1, 1, 1, 0.84f),
+             };
++            button.AddThemeFontOverride("font", UiFont());
+             button.AddThemeStyleboxOverride("normal", ShortcutStyle(new Color("#29333f")));
+             button.AddThemeStyleboxOverride("pressed", ShortcutStyle(new Color("#315e79")));
+             _shortcuts.Add(action, button);
+@@ -58,7 +59,7 @@ public partial class AndroidMain
+         Place(LeftShortcuts, right: false);
+         Place(!_overlayExpanded ? [Shortcut.Toggle]
+             : _shortcuts.ContainsKey(Shortcut.Library) ? LibraryShortcuts : RightShortcuts, right: true);
+-        _shortcuts[Shortcut.Toggle].Text = _overlayExpanded ? "Hide" : "Tools";
++        _shortcuts[Shortcut.Toggle].Text = _overlayExpanded ? "隐藏" : "工具";
+         foreach (var (action, button) in _shortcuts)
+             button.Visible = action == Shortcut.Toggle || _overlayExpanded;
+ 
