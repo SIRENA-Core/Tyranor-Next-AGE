@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## v1.1.0
+
 ### Added
 - 新增补丁 `0009`：游戏内可开关、可隐藏的虚拟按键（八方向键 + `Z`/`X`/`C`/`Shift`/`PgUp`/`PgDn`/`Tab`/`Q`/`Space`，走 AGE 引擎的 Win32 键盘键），支持按住、多指和滑动换键，弹窗、切后台、隐藏或编辑时静默松开所有按键；「设置」面板可调开关与不透明度，并可进入自定义布局编辑模式（拖动、缩放、增删、改键、保存/取消/恢复默认），按游戏保存到 `android-overlay.json`。
 - 新增补丁 `0008`：通用宿主扩展点 `AndroidHostOptions` 与 `ConfigureHost` 分部方法；补丁 `0010`（TYN 专属）经此读取 `tyn-launch.json` 的 `tynHost` / `touchControls` / `language`，`touchControls` 的含义与默认值不变。
