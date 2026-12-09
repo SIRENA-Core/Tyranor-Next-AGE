@@ -4,7 +4,7 @@
   "upstream": {
     "repo": "https://github.com/OpenMaid/OpenMaidEngine.git",
     "branch": "develop",
-    "commit": "eca38ffeeca50c4ff8fa4426520504d40c4ace9a",
+    "commit": "3a8c3588d2d20d7bc42afa2ca57ad2e350a3e10a",
     "tag": "v0.14.0",
     "license": "MIT"
   },
@@ -61,8 +61,8 @@
     "launchAction": "com.tyranor.next.action.LAUNCH_AGE",
     "minSdk": 24,
     "targetSdk": 36,
-    "versionCode": 3,
-    "versionName": "1.0.1",
+    "versionCode": 4,
+    "versionName": "1.1.0",
     "dotNetVersion": "10.0",
     "godotVersion": "4.7.stable.mono"
   },
