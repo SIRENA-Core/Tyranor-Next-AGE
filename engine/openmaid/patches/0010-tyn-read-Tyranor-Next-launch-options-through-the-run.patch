@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E5=8F=81=E6=9F=92?=
+ <70445143+yuukana1@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 19:55:38 -0800
+Subject: [PATCH] tyn: read Tyranor-Next launch options through the runtime
+ host hooks
+
+
+diff --git a/android/godot/AndroidMain.TynHost.cs b/android/godot/AndroidMain.TynHost.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d4c218d51ed7a24fc37b79acb0658a306eb7be19
+--- /dev/null
++++ b/android/godot/AndroidMain.TynHost.cs
+@@ -0,0 +1,9 @@
++using Ome.Engine.Hosting;
++
++/// <summary>Tyranor-Next's host integration: its launch file sets the host options (<see cref="TynLaunchOptions"/>).
++/// The standalone build has no such file and keeps the defaults.</summary>
++public partial class AndroidMain
++{
++    partial void ConfigureHost(string[] args, ref AndroidHostOptions host)
++        => host = TynLaunchOptions.Read(host, ArgumentValue(args, "--data-root"));
++}
+diff --git a/android/hosting/TynLaunchOptions.cs b/android/hosting/TynLaunchOptions.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4d507174f3afe00e76b78a2c5876be8b11187de6
+--- /dev/null
++++ b/android/hosting/TynLaunchOptions.cs
+@@ -0,0 +1,68 @@
++using System.Text.Json;
++
++namespace Ome.Engine.Hosting;
++
++/// <summary>
++/// Tyranor-Next's launch file, <c>tyn-launch.json</c>, which the host APK writes into the game's data root. Beyond
++/// the shared launch configuration it carries <c>tynHost</c> (Tyranor-Next picked the game, so the runtime offers no
++/// game library and a failure returns to it), <c>touchControls</c> (the floating controls at all) and
++/// <c>language</c>, which also chooses the interface language until the player picks one.
++/// </summary>
++public static class TynLaunchOptions
++{
++    public const string FileName = "tyn-launch.json";
++    public const int MaximumBytes = 32 * 1024;
++
++    /// <summary>The launch file under <c>--data-root</c>, or null when the runtime was not started by
++    /// Tyranor-Next.</summary>
++    public static string? FindLaunchFile(string? dataRoot)
++    {
++        if (string.IsNullOrWhiteSpace(dataRoot)) return null;
++        string path = Path.Combine(dataRoot, FileName);
++        return File.Exists(path) ? path : null;
++    }
++
++    /// <summary>The host options for a launch file's text. The shared configuration parser reports a damaged file;
++    /// here a field that cannot be read keeps its standalone default.</summary>
++    public static AndroidHostOptions Apply(AndroidHostOptions host, string launchFile, string json)
++    {
++        bool tynHost = false, touchControls = true;
++        string? language = null;
++        try
++        {
++            using var document = JsonDocument.Parse(json);
++            JsonElement root = document.RootElement;
++            if (root.ValueKind == JsonValueKind.Object)
++            {
++                if (root.TryGetProperty("tynHost", out var h) && h.ValueKind is JsonValueKind.True or JsonValueKind.False)
++                    tynHost = h.GetBoolean();
++                if (root.TryGetProperty("touchControls", out var t) && t.ValueKind is JsonValueKind.True or JsonValueKind.False)
++                    touchControls = t.GetBoolean();
++                if (root.TryGetProperty("language", out var l) && l.ValueKind == JsonValueKind.String)
++                    language = l.GetString();
++            }
++        }
++        catch (JsonException)
++        {
++        }
++        return host with
++        {
++            LaunchConfigPath = launchFile,
++            GameLibrary = host.GameLibrary && !tynHost,
++            LaunchedByApp = host.LaunchedByApp || tynHost,
++            FloatingControls = host.FloatingControls && touchControls,
++            UiLanguage = AndroidHostOptions.UiLanguageFor(language) ?? host.UiLanguage,
++        };
++    }
++
++    public static AndroidHostOptions Read(AndroidHostOptions host, string? dataRoot)
++    {
++        if (FindLaunchFile(dataRoot) is not { } path) return host;
++        var file = new FileInfo(path);
++        // An oversized or unreadable file still becomes the launch configuration, whose parser reports it.
++        string json = "";
++        try { if (file.Length <= MaximumBytes) json = File.ReadAllText(path); }
++        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
++        return Apply(host, path, json);
++    }
++}
+diff --git a/android/tests/TynLaunchOptionsTests.cs b/android/tests/TynLaunchOptionsTests.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c3c4033eb7023c16f67422f7cd7d92593c0bf45e
+--- /dev/null
++++ b/android/tests/TynLaunchOptionsTests.cs
+@@ -0,0 +1,68 @@
++using Ome.Engine.Hosting;
++
++public sealed class TynLaunchOptionsTests
++{
++    [Fact]
++    public void TheHostLaunchFileHidesTheLibraryAndReturnsOnFailure()
++    {
++        var host = TynLaunchOptions.Apply(new AndroidHostOptions(), "/data/x/tyn-launch.json",
++            """{"gameRoot":"/storage/emulated/0/Games/bg0","touchControls":true,"tynHost":true,"chineseText":"on","language":"zh-hans"}""");
++        Assert.Equal("/data/x/tyn-launch.json", host.LaunchConfigPath);
++        Assert.False(host.GameLibrary);
++        Assert.True(host.LaunchedByApp);
++        Assert.True(host.FloatingControls);
++        Assert.Equal("zh-Hans", host.UiLanguage);
++    }
++
++    [Fact]
++    public void TouchControlsOffHidesTheFloatingControls()
++    {
++        var host = TynLaunchOptions.Apply(new AndroidHostOptions(), "f", """{"tynHost":true,"touchControls":false,"language":"en"}""");
++        Assert.False(host.FloatingControls);
++        Assert.Equal("en", host.UiLanguage);
++    }
++
++    [Theory]
++    [InlineData("{}")]
++    [InlineData("not json")]
++    [InlineData("""{"tynHost":"yes","touchControls":1,"language":"ja"}""")]
++    public void MissingOrDamagedFieldsKeepTheDefaults(string json)
++    {
++        var host = TynLaunchOptions.Apply(new AndroidHostOptions(), "f", json);
++        Assert.True(host.GameLibrary);
++        Assert.False(host.LaunchedByApp);
++        Assert.True(host.FloatingControls);
++        Assert.Null(host.UiLanguage);
++        Assert.Equal("f", host.LaunchConfigPath);
++    }
++
++    [Fact]
++    public void TheSharedLaunchConfigurationIgnoresTheHostFields()
++    {
++        var config = AndroidLaunchConfig.Parse(
++            """{"gameRoot":"/storage/emulated/0/Games/bg0","touchControls":false,"tynHost":true,"chineseText":"on","language":"zh-hans"}""");
++        Assert.Equal("/storage/emulated/0/Games/bg0", config.GameRoot);
++        Assert.Equal(AndroidLaunchConfig.ChineseOn, config.ChineseText);
++        Assert.Equal("zh-hans", config.Language);
++    }
++
++    [Fact]
++    public void ReadFindsTheFileUnderTheDataRootOnly()
++    {
++        string root = Path.Combine(Path.GetTempPath(), "ome-host-" + Guid.NewGuid().ToString("N"));
++        try
++        {
++            Directory.CreateDirectory(root);
++            Assert.Equal(new AndroidHostOptions(), TynLaunchOptions.Read(new AndroidHostOptions(), root));
++            Assert.Equal(new AndroidHostOptions(), TynLaunchOptions.Read(new AndroidHostOptions(), null));
++            File.WriteAllText(Path.Combine(root, TynLaunchOptions.FileName), """{"tynHost":true}""");
++            var host = TynLaunchOptions.Read(new AndroidHostOptions(), root);
++            Assert.False(host.GameLibrary);
++            Assert.Equal(Path.Combine(root, TynLaunchOptions.FileName), host.LaunchConfigPath);
++        }
++        finally
++        {
++            Directory.Delete(root, true);
++        }
++    }
++}

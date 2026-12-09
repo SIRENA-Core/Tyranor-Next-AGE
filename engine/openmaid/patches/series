@@ -4,3 +4,8 @@
 0003-tyn-add-Android-SAF-plugin-and-dual-ABI-FFmpeg-build.patch
 0004-tyn-add-Android-unit-tests-and-isolated-APK-export-t.patch
 0005-tyn-localize-Android-runtime-UI-overlays-and-dialogs.patch
+0006-tyn-align-the-Android-runtime-with-the-shared-upstre.patch
+0007-tyn-release-only-its-own-frontend-modal-hold-on-resu.patch
+0008-tyn-add-host-options-for-apps-that-embed-the-Android.patch
+0009-tyn-add-a-customizable-virtual-pad-and-per-game-touc.patch
+0010-tyn-read-Tyranor-Next-launch-options-through-the-run.patch

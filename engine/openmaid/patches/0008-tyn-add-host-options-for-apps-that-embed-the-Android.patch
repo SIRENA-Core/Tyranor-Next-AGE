@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E5=8F=81=E6=9F=92?=
+ <70445143+yuukana1@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 19:50:49 -0800
+Subject: [PATCH] tyn: add host options for apps that embed the Android runtime
+
+
+diff --git a/android/godot/AndroidMain.Host.cs b/android/godot/AndroidMain.Host.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..51d8f849c5a26ac3f9853304f4fce6b3c7d05a77
+--- /dev/null
++++ b/android/godot/AndroidMain.Host.cs
+@@ -0,0 +1,18 @@
++using Ome.Engine.Hosting;
++
++/// <summary>The extension point for an app that embeds the runtime (<see cref="AndroidHostOptions"/>).</summary>
++public partial class AndroidMain
++{
++    private AndroidHostOptions _host = new();
++
++    /// <summary>Lets an embedding app's own partial file change the host options before anything starts. The
++    /// standalone build has no implementation, so the call compiles away.</summary>
++    partial void ConfigureHost(string[] args, ref AndroidHostOptions host);
++
++    private void ResolveHost()
++    {
++        AndroidHostOptions host = new();
++        ConfigureHost(Godot.OS.GetCmdlineUserArgs(), ref host);
++        _host = host;
++    }
++}
+diff --git a/android/godot/AndroidMain.UiLanguage.cs b/android/godot/AndroidMain.UiLanguage.cs
+index 857e8d7d3a9e615f47ff751c2a673dd4431a960c..2e2e236c49a105cd34721b826818c4b0700c6f33 100644
+--- a/android/godot/AndroidMain.UiLanguage.cs
++++ b/android/godot/AndroidMain.UiLanguage.cs
+@@ -18,7 +18,7 @@ public partial class AndroidMain
+         {
+             if (error is not FileNotFoundException) GD.PushWarning($"[android-ui] {error.Message}");
+         }
+-        AndroidUiText.Select(saved, OS.GetLocaleLanguage());
++        AndroidUiText.Select(saved ?? _host.UiLanguage, OS.GetLocaleLanguage());
+         ApplyUiFont();
+     }
+ 
+diff --git a/android/godot/AndroidMain.cs b/android/godot/AndroidMain.cs
+index 0d604e91542e62b71d1ec1b2ec36c8d86dc7ef7d..b100d66bf4a8d066c9f5261abe9d3127645e43e4 100644
+--- a/android/godot/AndroidMain.cs
++++ b/android/godot/AndroidMain.cs
+@@ -19,6 +19,7 @@ public partial class AndroidMain : Control
+ 
+     public override void _Ready()
+     {
++        ResolveHost();
+         ReadUiLanguage();
+         GetTree().QuitOnGoBack = false;
+         GetTree().Root.GuiEmbedSubwindows = true;
+@@ -51,9 +52,9 @@ public partial class AndroidMain : Control
+             }
+             string workingDirectory = ProjectSettings.GlobalizePath("user://");
+             string? external = OS.HasFeature("android") ? ExternalFilesDirectory() : null;
+-            InitializeSafLibrary(external, workingDirectory);
++            if (_host.GameLibrary) InitializeSafLibrary(external, workingDirectory);
+             _installDestination = external == null ? null : Path.Combine(external, "games");
+-            string configPath = ProjectSettings.GlobalizePath(LaunchConfig);
++            string configPath = _host.LaunchConfigPath ?? ProjectSettings.GlobalizePath(LaunchConfig);
+             CancellationToken cancellation = _closing.Token;
+             var library = _safLibrary;
+             string? chosenRoot = _safSelectedRoot;
+@@ -146,7 +147,10 @@ public partial class AndroidMain : Control
+             return;
+         }
+         string destination = _installDestination ?? T("the app-specific external files directory under games", "应用专属外部存储下的 games 目录");
+-        string help = _packageChecked
++        string help = _host.LaunchedByApp
++            ? T("Check the game folder in the app that opened this game, then open it again.",
++                "请在打开本游戏的应用中检查游戏目录，然后重新打开。")
++            : _packageChecked
+             ? T("Copy the whole installed game folder (the one holding SYS4INI.BIN) into /sdcard/Download/OME/, "
+                 + $"or, if Android denies access there, into:\n{destination}",
+                 $"请将含 SYS4INI.BIN 的完整游戏目录复制到 /sdcard/Download/OME/。如果系统不允许访问，请放入：\n{destination}")
+@@ -232,6 +236,11 @@ public partial class AndroidMain : Control
+ 
+         var actions = new HBoxContainer();
+         layout.AddChild(actions);
++        if (_host.LaunchedByApp)
++        {
++            AddPageButton(actions, T("Close", "关闭"), () => Finish(1), AndroidUiStyle.Primary);
++            return;
++        }
+         if (_safLibrary != null)
+             AddPageButton(actions, T("Game library", "游戏库"), ShowSafLibrary, AndroidUiStyle.Primary);
+         AddPageButton(actions, T("Retry scan", "重新扫描"), BeginScan,
+diff --git a/android/godot/AndroidTouchOverlay.cs b/android/godot/AndroidTouchOverlay.cs
+index cce30b0d848d20ef9ab071493d8a6a19a205ff00..b02e202543f9abbbd2677ac571ffbc3e2363ca54 100644
+--- a/android/godot/AndroidTouchOverlay.cs
++++ b/android/godot/AndroidTouchOverlay.cs
+@@ -16,6 +16,7 @@ public partial class AndroidMain
+ 
+     private void CreateTouchOverlay()
+     {
++        if (!_host.FloatingControls) return;
+         _touchOverlay = new Control { MouseFilter = MouseFilterEnum.Ignore, ZIndex = 5 };
+         AddChild(_touchOverlay);
+         _touchOverlay.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+diff --git a/android/hosting/AndroidHostOptions.cs b/android/hosting/AndroidHostOptions.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3ba20aec9cc21c7b15fdab209aac4395eb7a1766
+--- /dev/null
++++ b/android/hosting/AndroidHostOptions.cs
+@@ -0,0 +1,35 @@
++namespace Ome.Engine.Hosting;
++
++/// <summary>
++/// How an app that embeds this runtime starts it. The standalone build keeps the defaults: its own launch
++/// configuration, its game library, the touch shortcuts, and a failure page that can scan again. An embedding app sets
++/// them from its partial <c>AndroidMain.ConfigureHost</c>.
++/// </summary>
++public sealed record AndroidHostOptions
++{
++    /// <summary>The launch configuration to read instead of the runtime's own.</summary>
++    public string? LaunchConfigPath { get; init; }
++
++    /// <summary>Whether the runtime offers its own game library. An app that picks the game itself turns it off.</summary>
++    public bool GameLibrary { get; init; } = true;
++
++    /// <summary>Whether the floating shortcuts and the virtual pad are available at all.</summary>
++    public bool FloatingControls { get; init; } = true;
++
++    /// <summary>Another app picked the game: a failure page offers Close, returning to that app, rather than a scan.
++    /// </summary>
++    public bool LaunchedByApp { get; init; }
++
++    /// <summary>The interface language the embedding app asks for, "en" or "zh-Hans", used until the player picks
++    /// one in the game menu; null follows the device.</summary>
++    public string? UiLanguage { get; init; }
++
++    /// <summary>"en" or "zh-Hans" for a language tag such as "zh-hans", "zh_CN" or "en-US", else null.</summary>
++    public static string? UiLanguageFor(string? tag)
++    {
++        string language = (tag ?? "").Trim().Split('-', '_')[0];
++        if (language.Equals("zh", StringComparison.OrdinalIgnoreCase)) return "zh-Hans";
++        if (language.Equals("en", StringComparison.OrdinalIgnoreCase)) return "en";
++        return null;
++    }
++}
+diff --git a/android/tests/AndroidHostOptionsTests.cs b/android/tests/AndroidHostOptionsTests.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..447c7f0334190b756a22d8a1bcc73b19447173c6
+--- /dev/null
++++ b/android/tests/AndroidHostOptionsTests.cs
+@@ -0,0 +1,35 @@
++using Ome.Android.Hosting;
++using Ome.Engine.Hosting;
++
++public sealed class AndroidHostOptionsTests
++{
++    [Fact]
++    public void TheStandaloneDefaultsKeepEveryFeature()
++    {
++        var host = new AndroidHostOptions();
++        Assert.Null(host.LaunchConfigPath);
++        Assert.True(host.GameLibrary);
++        Assert.True(host.FloatingControls);
++        Assert.False(host.LaunchedByApp);
++        Assert.Null(host.UiLanguage);
++    }
++
++    [Theory]
++    [InlineData("zh-hans", "zh-Hans")]
++    [InlineData("zh_CN", "zh-Hans")]
++    [InlineData("ZH", "zh-Hans")]
++    [InlineData("en-US", "en")]
++    [InlineData("ja", null)]
++    [InlineData("", null)]
++    [InlineData(null, null)]
++    public void LanguageTagsMapToTheInterfaceLanguages(string? tag, string? expected)
++        => Assert.Equal(expected, AndroidHostOptions.UiLanguageFor(tag));
++
++    [Theory]
++    [InlineData("zh-Hans", "en", true)]
++    [InlineData("en", "zh", false)]
++    [InlineData(null, "zh", true)]
++    [InlineData(null, "en", false)]
++    public void AnAppLanguageActsLikeASavedChoice(string? hostLanguage, string device, bool chinese)
++        => Assert.Equal(chinese, AndroidUiText.IsChinese(hostLanguage, device));
++}

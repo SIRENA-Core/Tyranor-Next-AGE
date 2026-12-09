@@ -1,0 +1,2020 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E5=8F=81=E6=9F=92?=
+ <70445143+yuukana1@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 19:54:21 -0800
+Subject: [PATCH] tyn: add a customizable virtual pad and per-game touch
+ control settings
+
+
+diff --git a/android/godot/AndroidGameSession.cs b/android/godot/AndroidGameSession.cs
+index 5165f28aa8e00274f2ab202c89e4300af7fa854f..943c647816b28add1b6511b941eb51a5c2013e15 100644
+--- a/android/godot/AndroidGameSession.cs
++++ b/android/godot/AndroidGameSession.cs
+@@ -54,6 +54,7 @@ public partial class AndroidMain
+         if (!RunLock.TryAcquire(persistence.ProfileRoot, markStart: true, out _runLock, out var refusal))
+             throw new IOException(refusal!.Message);
+         if (_runLock.Warning is { } warning) GD.PushWarning($"[startup] {warning}");
++        _overlayPrefsDirectory = persistence.ProfileRoot;
+ 
+         var assetOptions = AssetLaunchOptions.Resolve(args, install.Root);
+         IAssetStore assetStore = new Sys4AssetStore(catalog, install.Root, assetOptions.LooseRoots.ToArray());
+diff --git a/android/godot/AndroidInputDevice.cs b/android/godot/AndroidInputDevice.cs
+index 1817237630515515104f79955673350afccb393d..d99dd291739ef9b4c761aeb5e0ee8e2109f78641 100644
+--- a/android/godot/AndroidInputDevice.cs
++++ b/android/godot/AndroidInputDevice.cs
+@@ -20,7 +20,8 @@ public partial class AndroidMain
+ 
+     public override void _Input(InputEvent input)
+     {
+-        if (_waits == null || _paused || _exiting || _dialog != null || _startupPage != null || SafLibraryVisible) return;
++        if (_waits == null || _paused || _exiting || _dialog != null || _startupPage != null || SafLibraryVisible
++            || _padEditor != null) return;
+         ulong now = Time.GetTicksMsec();
+         switch (input)
+         {
+@@ -28,12 +29,13 @@ public partial class AndroidMain
+                 RouteTouch(touch.Index, touch.Position, touch.Pressed, touch.IsCanceled(), now);
+                 break;
+             case InputEventScreenDrag drag:
+-                Touch.Drag(drag.Index, ToGamePoint(drag.Position), now);
++                if (!RouteOverlayDrag(drag.Index, drag.Position)) Touch.Drag(drag.Index, ToGamePoint(drag.Position), now);
+                 break;
+             case InputEventMouseButton { Device: not EmulatedEventDevice } mouse:
+                 RouteMouse(mouse, now);
+                 break;
+             case InputEventMouseMotion { Device: not EmulatedEventDevice } motion:
++                if (motion.ButtonMask.HasFlag(MouseButtonMask.Left) && RouteOverlayDrag(MouseFinger, motion.Position)) break;
+                 AndroidPoint? point = ToGamePoint(motion.Position);
+                 Touch.Drag(MouseFinger, point, now);
+                 if (point is { } hover && !motion.ButtonMask.HasFlag(MouseButtonMask.Left)) SendPointerMove(hover);
+@@ -105,7 +107,8 @@ public partial class AndroidMain
+         }
+         if (down && !ServiceSilentInputClear()) return;
+         bool changed = down ? _heldKeys.Add(key) : _heldKeys.Remove(key);
+-        if (changed && (key != ControlKey || !_skipHeld)) _waits!.Key(key, down);
++        // A key the virtual pad holds is already down in the engine: the keyboard adds no edge of its own.
++        if (changed && (key != ControlKey || !_skipHeld) && _pad?.HoldsVirtualKey(key) != true) _waits!.Key(key, down);
+     }
+ 
+     private void SendPointerMove(AndroidPoint point)
+@@ -131,7 +134,7 @@ public partial class AndroidMain
+     {
+         if (!ServiceSilentInputClear()) return;
+         _skipHeld = !_skipHeld;
+-        if (!_heldKeys.Contains(ControlKey)) _waits?.Key(ControlKey, _skipHeld);
++        if (!_heldKeys.Contains(ControlKey) && _pad?.HoldsVirtualKey(ControlKey) != true) _waits?.Key(ControlKey, _skipHeld);
+     }
+ 
+     private void ServiceInput()
+@@ -139,6 +142,7 @@ public partial class AndroidMain
+         if (!ServiceSilentInputClear()) return;
+         ulong now = Time.GetTicksMsec();
+         _touch?.Tick(now);
++        _pad?.Tick(now);
+         if (_rightReleaseAt is { } release && release <= now)
+         {
+             _rightReleaseAt = null;
+@@ -157,6 +161,8 @@ public partial class AndroidMain
+     {
+         _keysToClear.UnionWith(_heldKeys);
+         if (_skipHeld) _keysToClear.Add(ControlKey);
++        // Virtual pad keys go up without edges too, so a dialog, the editor or a pause never leaves one held.
++        _keysToClear.UnionWith(TakePadKeysForSilentClear());
+         ResetInputState();
+         TryClearButtons(3);
+     }
+diff --git a/android/godot/AndroidLifecycle.cs b/android/godot/AndroidLifecycle.cs
+index db7066d61f3afcd98971be08c87482ee0d6a360d..e98a79bc87aecb69e15b0d2df6f4d288292facd2 100644
+--- a/android/godot/AndroidLifecycle.cs
++++ b/android/godot/AndroidLifecycle.cs
+@@ -25,6 +25,7 @@ public partial class AndroidMain
+                         if (_safImport?.IsBusy != true) CloseSafLibrary();
+                     }
+                     else if (_dialog != null) _cancelDialog?.Invoke();
++                    else if (_padEditor != null) CancelPadEditorStep();
+                     else OpenExitConfirmation();
+                 }
+                 break;
+diff --git a/android/godot/AndroidMain.PadEditor.cs b/android/godot/AndroidMain.PadEditor.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b9ae36aa3e6ed4473b1f68b5f29804258ff5face
+--- /dev/null
++++ b/android/godot/AndroidMain.PadEditor.cs
+@@ -0,0 +1,225 @@
++using Godot;
++using Ome.Engine.Hosting;
++
++/// <summary>
++/// The pad layout editor: the game holds still and receives no input while the player drags controls, resizes,
++/// adds, removes and remaps them; Save stores the layout in the game's data directory, Cancel drops the changes.
++/// </summary>
++public partial class AndroidMain
++{
++    private AndroidPadEditor? _padEditor;
++    private Control? _editorLayer;
++    private Control? _keyChooser;
++    private Button? _remapButton, _deleteButton, _growButton, _shrinkButton;
++    private Vector2 _dragOffset;
++    private bool _dragging;
++
++    private void BeginPadEditor()
++    {
++        if (_touchOverlay == null || _padEditor != null || _dialog != null || _exiting) return;
++        ClearInputSilently();
++        _waits?.SetFrontendModalHold(true);
++        var (left, right) = SafeInsets();
++        _padEditor = new AndroidPadEditor(_overlayPrefs.Layout, AndroidPadLayout.Default(Size.X, Size.Y, left, right));
++
++        var layer = new Control { ZIndex = 45, MouseFilter = MouseFilterEnum.Stop };
++        _editorLayer = layer;
++        AddChild(layer);
++        layer.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
++        layer.GuiInput += OnEditorInput;
++        var shade = new ColorRect { Color = new Color(0, 0, 0, 0.35f), MouseFilter = MouseFilterEnum.Ignore };
++        layer.AddChild(shade);
++        shade.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
++
++        var bars = new VBoxContainer { MouseFilter = MouseFilterEnum.Ignore };
++        bars.AddThemeConstantOverride("separation", InterfacePixels(8));
++        layer.AddChild(bars);
++        bars.SetAnchorsAndOffsetsPreset(LayoutPreset.CenterTop);
++        bars.GrowHorizontal = GrowDirection.Both;
++        bars.OffsetTop = InterfacePixels(10);
++
++        var main = Bar(bars);
++        EditorButton(main, AndroidPadText.AddKey, () => ShowKeyChooser(AndroidPadText.ChooseNewKey, key => _padEditor?.Add(AndroidPadItemKind.Key, key)));
++        EditorButton(main, AndroidPadText.AddDPad, () => _padEditor?.Add(AndroidPadItemKind.DPad));
++        EditorButton(main, AndroidPadText.Reset, () => _padEditor?.ResetToDefault());
++        EditorButton(main, AndroidPadText.Cancel, () => EndPadEditor(save: false));
++        EditorButton(main, AndroidPadText.Save, () => EndPadEditor(save: true)).ThemeTypeVariation = AndroidUiStyle.Primary;
++
++        var selection = Bar(bars);
++        _shrinkButton = EditorButton(selection, AndroidPadText.Smaller, () => _padEditor?.Shrink());
++        _growButton = EditorButton(selection, AndroidPadText.Larger, () => _padEditor?.Grow());
++        _remapButton = EditorButton(selection, AndroidPadText.Remap, () => ShowKeyChooser(AndroidPadText.ChooseRemap, key => _padEditor?.Remap(key)));
++        _deleteButton = EditorButton(selection, AndroidPadText.Delete, () => _padEditor?.RemoveSelected());
++        _deleteButton.ThemeTypeVariation = AndroidUiStyle.Danger;
++
++        var hint = new Label
++        {
++            Text = AndroidPadText.EditorHint,
++            HorizontalAlignment = HorizontalAlignment.Center,
++            MouseFilter = MouseFilterEnum.Ignore,
++        };
++        hint.ThemeTypeVariation = AndroidUiStyle.Dim;
++        hint.AddThemeConstantOverride("outline_size", InterfacePixels(4));
++        hint.AddThemeColorOverride("font_outline_color", new Color(0, 0, 0, 0.8f));
++        bars.AddChild(hint);
++
++        RefreshPadEditor();
++        RefreshGuiTouch();
++        GD.Print("[android-pad] editor opened");
++
++        HBoxContainer Bar(Container parent)
++        {
++            var panel = new PanelContainer { SizeFlagsHorizontal = SizeFlags.ShrinkCenter };
++            panel.AddThemeStyleboxOverride("panel", AndroidUiStyle.Box(AndroidUiStyle.Surface with { A = 0.94f },
++                AndroidUiStyle.Border, InterfacePixels(1), InterfacePixels(14), InterfacePixels(8), InterfacePixels(6)));
++            parent.AddChild(panel);
++            var row = new HBoxContainer();
++            row.AddThemeConstantOverride("separation", InterfacePixels(6));
++            panel.AddChild(row);
++            return row;
++        }
++    }
++
++    private Button EditorButton(Container parent, string text, Action pressed)
++    {
++        var button = new Button { Text = text, CustomMinimumSize = new Vector2(InterfacePixels(76), InterfacePixels(44)) };
++        button.AddThemeFontSizeOverride("font_size", InterfacePixels(16));
++        button.Pressed += () =>
++        {
++            pressed();
++            RefreshPadEditor();
++        };
++        parent.AddChild(button);
++        return button;
++    }
++
++    private void RefreshPadEditor()
++    {
++        if (_padEditor == null) return;
++        int selected = _padEditor.Selected;
++        AndroidPadItem? item = selected >= 0 ? _padEditor.Items[selected] : null;
++        bool any = item != null;
++        if (_shrinkButton != null) _shrinkButton.Disabled = !any;
++        if (_growButton != null) _growButton.Disabled = !any;
++        if (_deleteButton != null) _deleteButton.Disabled = !any;
++        if (_remapButton != null)
++        {
++            _remapButton.Disabled = item?.Kind != AndroidPadItemKind.Key;
++            _remapButton.Text = item?.Kind == AndroidPadItemKind.Key ? AndroidPadText.RemapTo(item.Key) : AndroidPadText.Remap;
++        }
++        LayoutTouchOverlay();
++    }
++
++    private void OnEditorInput(InputEvent input)
++    {
++        if (_padEditor == null || _padView == null || _keyChooser != null) return;
++        switch (input)
++        {
++            case InputEventMouseButton { ButtonIndex: MouseButton.Left } button when button.Pressed:
++            {
++                int hit = _padView.HitTest(button.Position);
++                _padEditor.Select(hit);
++                _dragging = hit >= 0;
++                if (_dragging)
++                {
++                    var place = _padView.Place(_padEditor.Items[hit]);
++                    _dragOffset = button.Position - new Vector2((float)place.CenterX, (float)place.CenterY);
++                }
++                RefreshPadEditor();
++                break;
++            }
++            case InputEventMouseButton { ButtonIndex: MouseButton.Left }:
++                _dragging = false;
++                break;
++            case InputEventMouseMotion motion when _dragging && _padEditor.Selected >= 0:
++            {
++                Vector2 centre = motion.Position - _dragOffset;
++                _padEditor.MoveTo(centre.X / Size.X, centre.Y / Size.Y);
++                // Store where the control really is, so it never sits partly off a screen of another shape.
++                var place = _padView.Place(_padEditor.Items[_padEditor.Selected]);
++                _padEditor.MoveTo(place.CenterX / Size.X, place.CenterY / Size.Y);
++                RefreshPadEditor();
++                break;
++            }
++            default:
++                return;
++        }
++        _editorLayer?.AcceptEvent();
++    }
++
++    /// <summary>A grid of every key a pad button may send, by key cap and usual function.</summary>
++    private void ShowKeyChooser(string title, Action<AndroidPadKey> chosen)
++    {
++        if (_editorLayer == null || _keyChooser != null) return;
++        var backdrop = new ColorRect { Color = new Color(0, 0, 0, 0.5f), MouseFilter = MouseFilterEnum.Stop };
++        _keyChooser = backdrop;
++        _editorLayer.AddChild(backdrop);
++        backdrop.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
++        var center = new CenterContainer { MouseFilter = MouseFilterEnum.Ignore };
++        backdrop.AddChild(center);
++        center.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
++        var panel = new PanelContainer();
++        center.AddChild(panel);
++        var layout = new VBoxContainer();
++        layout.AddThemeConstantOverride("separation", InterfacePixels(10));
++        panel.AddChild(layout);
++        layout.AddChild(new Label { Text = title, ThemeTypeVariation = AndroidUiStyle.Heading });
++        var grid = new GridContainer { Columns = 6 };
++        grid.AddThemeConstantOverride("h_separation", InterfacePixels(6));
++        grid.AddThemeConstantOverride("v_separation", InterfacePixels(6));
++        layout.AddChild(grid);
++        foreach (AndroidPadKey key in AndroidPadKeys.Mappable)
++        {
++            var button = new Button
++            {
++                Text = $"{AndroidPadKeys.Cap(key)}\n{AndroidPadText.Caption(key)}",
++                CustomMinimumSize = new Vector2(InterfacePixels(84), InterfacePixels(58)),
++            };
++            button.AddThemeFontSizeOverride("font_size", InterfacePixels(15));
++            button.Pressed += () =>
++            {
++                CloseKeyChooser();
++                chosen(key);
++                RefreshPadEditor();
++            };
++            grid.AddChild(button);
++        }
++        var cancel = new Button { Text = AndroidPadText.Cancel, CustomMinimumSize = new Vector2(0, InterfacePixels(44)) };
++        cancel.Pressed += CloseKeyChooser;
++        layout.AddChild(cancel);
++    }
++
++    private void CloseKeyChooser()
++    {
++        _keyChooser?.QueueFree();
++        _keyChooser = null;
++    }
++
++    /// <summary>Back while editing: close the key list first, else leave without saving.</summary>
++    private void CancelPadEditorStep()
++    {
++        if (_keyChooser != null) CloseKeyChooser();
++        else EndPadEditor(save: false);
++    }
++
++    private void EndPadEditor(bool save)
++    {
++        if (_padEditor == null) return;
++        AndroidPadEditor editor = _padEditor;
++        _padEditor = null;
++        _dragging = false;
++        CloseKeyChooser();
++        _editorLayer?.QueueFree();
++        _editorLayer = null;
++        _remapButton = _deleteButton = _growButton = _shrinkButton = null;
++        _waits?.SetFrontendModalHold(false);
++        RefreshGuiTouch();
++        GD.Print($"[android-pad] editor closed save={save} items={editor.Items.Count} default={editor.IsDefault}");
++        if (save && _touchOverlay != null)
++        {
++            UpdateOverlayPrefs(_overlayPrefs with { Layout = editor.Result, VirtualKeys = true, Hidden = false });
++            ShowScreenshotNotice(editor.IsDefault ? AndroidPadText.Restored : AndroidPadText.Saved);
++        }
++        else LayoutTouchOverlay();
++    }
++}
+diff --git a/android/godot/AndroidMain.VirtualPad.cs b/android/godot/AndroidMain.VirtualPad.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..86b339c41e6250fc0eb58964ef85966fbb4b1607
+--- /dev/null
++++ b/android/godot/AndroidMain.VirtualPad.cs
+@@ -0,0 +1,203 @@
++using Godot;
++using Ome.Engine.Hosting;
++
++/// <summary>
++/// The virtual pad: keyboard keys for the scenes that want them (maps, menus, battles), drawn over the game and kept
++/// per game with the settings in <see cref="AndroidOverlayPrefs"/>. Off by default, so story players see only the
++/// shortcut columns.
++/// </summary>
++public partial class AndroidMain
++{
++    /// <summary>The pad control each pad finger is on.</summary>
++    private readonly Dictionary<int, int> _padFingers = [];
++    private AndroidPadView? _padView;
++    private AndroidVirtualPad? _pad;
++    private AndroidOverlayPrefs _overlayPrefs = new();
++    /// <summary>The running game's own data directory, which keeps its pad settings.</summary>
++    private string? _overlayPrefsDirectory;
++
++    private bool PadShown => _touchOverlay != null && _overlayPrefs.VirtualKeys && !_overlayPrefs.Hidden && _padEditor == null;
++
++    private void CreateVirtualPad(Control overlay)
++    {
++        _overlayPrefs = AndroidOverlayPrefs.Load(_overlayPrefsDirectory);
++        _pad = new AndroidVirtualPad(SendPadKey, vk => _heldKeys.Contains(vk) || (vk == ControlKey && _skipHeld));
++        _padView = new AndroidPadView { MouseFilter = MouseFilterEnum.Ignore, IsPressed = key => _pad?.IsPressed(key) == true };
++        overlay.AddChild(_padView);
++        _padView.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
++    }
++
++    /// <summary>The display cutouts on the left and right, in this control's pixels.</summary>
++    private (double Left, double Right) SafeInsets()
++    {
++        if (!OS.HasFeature("android")) return (0, 0);
++        Rect2I safe = DisplayServer.GetDisplaySafeArea();
++        Vector2I window = DisplayServer.WindowGetSize();
++        if (window.X <= 0 || safe.Size.X <= 0) return (0, 0);
++        double scale = Size.X / window.X;
++        return (Math.Max(0, safe.Position.X) * scale, Math.Max(0, window.X - safe.End.X) * scale);
++    }
++
++    private void LayoutVirtualPad(double safeLeft, double safeRight)
++    {
++        if (_padView == null || _touchOverlay == null) return;
++        _touchOverlay.Modulate = new Color(1, 1, 1, _padEditor != null ? 1 : _overlayPrefs.Alpha);
++        _padView.Visible = PadShown || _padEditor != null;
++        _padView.SafeLeft = safeLeft;
++        _padView.SafeRight = safeRight;
++        _padView.Editing = _padEditor != null;
++        _padView.Items = _padEditor?.Items
++            ?? _overlayPrefs.Layout ?? AndroidPadLayout.Default(Size.X, Size.Y, safeLeft, safeRight);
++        _padView.Selected = _padEditor?.Selected ?? -1;
++        _padView.QueueRedraw();
++    }
++
++    private bool PressPad(int finger, Vector2 position, ulong now)
++    {
++        if (!PadShown || _pad == null || _padView == null) return false;
++        int hit = _padView.HitTest(position);
++        if (hit < 0) return false;
++        if (!ServiceSilentInputClear()) return true;
++        AndroidPadItem item = _padView.Items[hit];
++        _padFingers[finger] = hit;
++        _pad.Set(finger, AndroidPadLayout.KeysAt(item, _padView.Place(item), position.X, position.Y), now);
++        _padView.QueueRedraw();
++        return true;
++    }
++
++    private bool DragPad(int finger, Vector2 position, ulong now)
++    {
++        if (!_padFingers.TryGetValue(finger, out int index) || _pad == null || _padView == null) return false;
++        var items = _padView.Items;
++        AndroidPadKey[] keys = [];
++        if (index < items.Count && items[index].Kind == AndroidPadItemKind.DPad)
++            keys = AndroidPadLayout.KeysAt(items[index], _padView.Place(items[index]), position.X, position.Y);
++        else
++        {
++            // Sliding off a key releases it, and onto another key presses that one. The finger stays the pad's, so the
++            // game never sees it.
++            int hit = _padView.HitTest(position);
++            if (hit >= 0 && items[hit].Kind == AndroidPadItemKind.Key)
++            {
++                _padFingers[finger] = hit;
++                keys = [items[hit].Key];
++            }
++        }
++        _pad.Set(finger, keys, now);
++        _padView.QueueRedraw();
++        return true;
++    }
++
++    private bool ReleasePad(int finger, ulong now)
++    {
++        if (!_padFingers.Remove(finger) || _pad == null) return false;
++        _pad.Release(finger, now);
++        _padView?.QueueRedraw();
++        return true;
++    }
++
++    /// <summary>Lifts every pad finger with ordinary key-ups, as when the pad goes away.</summary>
++    private void ReleasePadFingers()
++    {
++        _padFingers.Clear();
++        _pad?.ReleaseAll(Time.GetTicksMsec());
++        _padView?.QueueRedraw();
++    }
++
++    /// <summary>Forgets every pad touch and returns the keys still down, for a clear without edges.</summary>
++    private int[] TakePadKeysForSilentClear()
++    {
++        _padFingers.Clear();
++        _padView?.QueueRedraw();
++        return _pad?.TakeForSilentClear() ?? [];
++    }
++
++    private void SendPadKey(int virtualKey, bool down)
++    {
++        _waits?.Key(virtualKey, down);
++        GD.Print($"[android-pad] vk=0x{virtualKey:x2} {(down ? "down" : "up")}");
++    }
++
++    private void SetVirtualKeys(bool on)
++    {
++        if (!on) ReleasePadFingers();
++        UpdateOverlayPrefs(_overlayPrefs with { VirtualKeys = on });
++        ShowScreenshotNotice(on ? AndroidPadText.KeysOn : AndroidPadText.KeysOff);
++    }
++
++    private void SetOverlayHidden(bool hidden)
++    {
++        if (hidden) ReleasePadFingers();
++        UpdateOverlayPrefs(_overlayPrefs with { Hidden = hidden });
++        if (hidden) ShowScreenshotNotice(AndroidPadText.Hidden);
++    }
++
++    private void UpdateOverlayPrefs(AndroidOverlayPrefs prefs)
++    {
++        _overlayPrefs = prefs;
++        if (_overlayPrefsDirectory != null)
++        {
++            try { prefs.Save(_overlayPrefsDirectory); }
++            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
++            {
++                GD.PushWarning($"[android-pad] Settings not saved: {error.Message}");
++            }
++        }
++        LayoutTouchOverlay();
++        UpdateOverlayToggles();
++    }
++
++    /// <summary>The pad's settings: on or off, the controls' opacity, and the way into the layout editor.</summary>
++    private void ShowPadSettings()
++    {
++        if (_dialog != null || _exiting || _touchOverlay == null) return;
++        ClearInputSilently();
++        _waits?.SetFrontendModalHold(true);
++        _exitHold = true;
++        var content = new VBoxContainer();
++        content.AddThemeConstantOverride("separation", InterfacePixels(14));
++        AddSegmentRow(content, AndroidPadText.VirtualKeys, [AndroidPadText.Off, AndroidPadText.On],
++                      _overlayPrefs.VirtualKeys ? 1 : 0, index => SetVirtualKeys(index == 1));
++        AddSegmentRow(content, AndroidPadText.Opacity, AndroidPadText.OpacityLevels, _overlayPrefs.Opacity,
++                      index => UpdateOverlayPrefs(_overlayPrefs with { Opacity = index }));
++        AddPageButton(content, AndroidPadText.Customize, () =>
++        {
++            CloseDialog();
++            BeginPadEditor();
++        });
++        AddPageText(content, AndroidPadText.SettingsHint, AndroidUiStyle.Dim);
++        ShowDialog(AndroidPadText.SettingsTitle, "", [(AndroidPadText.Done, () => { })], () => { }, content);
++    }
++
++    private void AddSegmentRow(Container parent, string title, string[] labels, int selected, Action<int> chosen)
++    {
++        var row = new HBoxContainer();
++        row.AddThemeConstantOverride("separation", InterfacePixels(6));
++        row.AddChild(new Label { Text = title, SizeFlagsHorizontal = SizeFlags.ExpandFill, VerticalAlignment = VerticalAlignment.Center });
++        var group = new ButtonGroup();
++        for (int i = 0; i < labels.Length; i++)
++        {
++            int index = i;
++            var button = new Button
++            {
++                Text = labels[i],
++                ThemeTypeVariation = AndroidUiStyle.Segment,
++                ToggleMode = true,
++                ButtonGroup = group,
++                ButtonPressed = i == selected,
++                CustomMinimumSize = new Vector2(InterfacePixels(76), InterfacePixels(44)),
++            };
++            button.Pressed += () => chosen(index);
++            row.AddChild(button);
++        }
++        parent.AddChild(row);
++    }
++
++    private void CloseVirtualPad()
++    {
++        EndPadEditor(save: false);
++        _padView = null;
++        _pad = null;
++        _padFingers.Clear();
++    }
++}
+diff --git a/android/godot/AndroidMain.cs b/android/godot/AndroidMain.cs
+index b100d66bf4a8d066c9f5261abe9d3127645e43e4..c7202ade984276855238ca83fd7407b446ce90f9 100644
+--- a/android/godot/AndroidMain.cs
++++ b/android/godot/AndroidMain.cs
+@@ -288,7 +288,8 @@ public partial class AndroidMain : Control
+ 
+     private int InterfacePixels(int pixels) => AndroidStageLayout.Pixels(pixels, Size.Y);
+ 
+-    private void RefreshGuiTouch() => Input.EmulateMouseFromTouch = _startupPage != null || _dialog != null || SafLibraryVisible;
++    private void RefreshGuiTouch()
++        => Input.EmulateMouseFromTouch = _startupPage != null || _dialog != null || SafLibraryVisible || _padEditor != null;
+ 
+     private void Finish(int code)
+     {
+diff --git a/android/godot/AndroidPadStyle.cs b/android/godot/AndroidPadStyle.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..db5498c21ee7ab8109df057474a2ad2e834ebdc0
+--- /dev/null
++++ b/android/godot/AndroidPadStyle.cs
+@@ -0,0 +1,38 @@
++using Godot;
++
++/// <summary>The virtual pad's look, built on <see cref="AndroidUiStyle"/>'s colours: translucent controls over the
++/// game, and the accent for keys held down or functions switched on.</summary>
++internal static class AndroidPadStyle
++{
++    public static readonly Color Surface = AndroidUiStyle.Surface with { A = 0.82f };
++    public static readonly Color Held = new("2f4a8a");
++    public static readonly Color Outline = AndroidUiStyle.Border with { A = 0.9f };
++    public static readonly Color Text = AndroidUiStyle.Text;
++    public static readonly Color DimText = AndroidUiStyle.DimText;
++    public static readonly Color Accent = AndroidUiStyle.Accent;
++
++    public const string SettingsIcon =
++        "<path d='M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1'/>"
++        + "<circle cx='15' cy='6' r='2'/><circle cx='9' cy='12' r='2'/><circle cx='17' cy='18' r='2'/>";
++    public const string PadIcon =
++        "<rect x='2' y='7' width='20' height='11' rx='5.5'/><path d='M7 10.5v4M5 12.5h4'/>"
++        + "<circle cx='15.5' cy='11.5' r='1'/><circle cx='18' cy='14' r='1'/>";
++    public const string RestoreIcon =
++        "<circle cx='5' cy='12' r='1.3'/><circle cx='12' cy='12' r='1.3'/><circle cx='19' cy='12' r='1.3'/>";
++
++    /// <summary>Text centred on <paramref name="center"/>, shrunk to fit <paramref name="maxWidth"/>.</summary>
++    public static void DrawCentered(CanvasItem canvas, Font font, string text, Vector2 center, int size, float maxWidth,
++                                    Color color)
++    {
++        if (text.Length == 0 || size < 1) return;
++        Vector2 measured = font.GetStringSize(text, HorizontalAlignment.Left, -1, size);
++        if (measured.X > maxWidth && measured.X > 0)
++        {
++            size = Math.Max(6, (int)(size * maxWidth / measured.X));
++            measured = font.GetStringSize(text, HorizontalAlignment.Left, -1, size);
++        }
++        float ascent = font.GetAscent(size), descent = font.GetDescent(size);
++        canvas.DrawString(font, new Vector2(center.X - measured.X / 2, center.Y + (ascent - descent) / 2), text,
++                          HorizontalAlignment.Left, -1, size, color);
++    }
++}
+diff --git a/android/godot/AndroidPadView.cs b/android/godot/AndroidPadView.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0bde887f9a254da929643e848d015b03bd69b264
+--- /dev/null
++++ b/android/godot/AndroidPadView.cs
+@@ -0,0 +1,82 @@
++using Godot;
++using Ome.Engine.Hosting;
++
++/// <summary>
++/// Draws the virtual pad: a d-pad that lights the directions held, and round key buttons showing the key cap the
++/// games print and what it usually does. In the editor it also outlines every control and marks the selected one.
++/// Touches reach the pad through the shell's router, so it ignores the mouse.
++/// </summary>
++public partial class AndroidPadView : Control
++{
++    internal IReadOnlyList<AndroidPadItem> Items { get; set; } = [];
++    internal Func<AndroidPadKey, bool> IsPressed { get; set; } = static _ => false;
++    internal double SafeLeft { get; set; }
++    internal double SafeRight { get; set; }
++    internal bool Editing { get; set; }
++    internal int Selected { get; set; } = -1;
++
++    internal AndroidPadPlacement Place(AndroidPadItem item)
++        => AndroidPadLayout.Place(item, Size.X, Size.Y, SafeLeft, SafeRight);
++
++    internal int HitTest(Vector2 point)
++        => AndroidPadLayout.HitTest(Items, Size.X, Size.Y, point.X, point.Y, SafeLeft, SafeRight);
++
++    public override void _Draw()
++    {
++        for (int i = 0; i < Items.Count; i++)
++        {
++            AndroidPadItem item = Items[i];
++            AndroidPadPlacement place = Place(item);
++            var center = new Vector2((float)place.CenterX, (float)place.CenterY);
++            float r = (float)place.Radius;
++            if (item.Kind == AndroidPadItemKind.DPad) DrawDPad(center, r);
++            else DrawKey(item.Key, center, r);
++            if (!Editing) continue;
++            bool selected = i == Selected;
++            DrawArc(center, r + 3, 0, Mathf.Tau, 48, selected ? AndroidPadStyle.Accent : new Color(1, 1, 1, 0.5f),
++                    selected ? 4 : 1.5f, true);
++            if (selected)
++                DrawCircle(center + new Vector2(r * 0.72f, -r * 0.72f), Math.Max(6, r * 0.12f), AndroidPadStyle.Accent);
++        }
++    }
++
++    private void DrawDPad(Vector2 c, float r)
++    {
++        DrawCircle(c, r, AndroidPadStyle.Surface);
++        DrawArc(c, r - 1, 0, Mathf.Tau, 64, AndroidPadStyle.Outline, 1.5f, true);
++        DrawCircle(c, r * 0.2f, new Color(1, 1, 1, 0.08f));
++        (AndroidPadKey Key, float Angle)[] arms =
++            [(AndroidPadKey.Right, 0), (AndroidPadKey.Down, Mathf.Pi / 2), (AndroidPadKey.Left, Mathf.Pi), (AndroidPadKey.Up, -Mathf.Pi / 2)];
++        foreach (var (key, angle) in arms)
++        {
++            bool held = IsPressed(key);
++            if (held)
++            {
++                var wedge = new List<Vector2> { c + Vector2.FromAngle(angle - 0.62f) * r * 0.28f };
++                for (int s = 0; s <= 12; s++) wedge.Add(c + Vector2.FromAngle(angle - 0.62f + s * 1.24f / 12) * (r - 3));
++                wedge.Add(c + Vector2.FromAngle(angle + 0.62f) * r * 0.28f);
++                DrawColoredPolygon([.. wedge], new Color(AndroidPadStyle.Accent, 0.75f));
++            }
++            Vector2 dir = Vector2.FromAngle(angle), side = dir.Orthogonal();
++            Vector2 tip = c + dir * r * 0.82f, baseCentre = c + dir * r * 0.52f;
++            DrawColoredPolygon([tip, baseCentre + side * r * 0.2f, baseCentre - side * r * 0.2f],
++                               held ? Colors.White : AndroidPadStyle.Text);
++        }
++    }
++
++    private void DrawKey(AndroidPadKey key, Vector2 c, float r)
++    {
++        bool held = IsPressed(key);
++        DrawCircle(c, r, held ? AndroidPadStyle.Held : AndroidPadStyle.Surface);
++        DrawArc(c, r - 1, 0, Mathf.Tau, 48, held ? AndroidPadStyle.Accent : AndroidPadStyle.Outline, held ? 2.5f : 1.5f, true);
++        string caption = AndroidPadText.Caption(key);
++        Font font = GetThemeDefaultFont();
++        bool twoLines = r >= 24 && caption.Length != 0;
++        Color ink = held ? Colors.White : AndroidPadStyle.Text;
++        AndroidPadStyle.DrawCentered(this, font, AndroidPadKeys.Cap(key), c - new Vector2(0, twoLines ? r * 0.2f : 0),
++                                         (int)(r * (twoLines ? 0.62f : 0.72f)), r * 1.6f, ink);
++        if (twoLines)
++            AndroidPadStyle.DrawCentered(this, font, caption, c + new Vector2(0, r * 0.42f), (int)(r * 0.34f), r * 1.5f,
++                                             held ? Colors.White : AndroidPadStyle.DimText);
++    }
++}
+diff --git a/android/godot/AndroidTouchOverlay.cs b/android/godot/AndroidTouchOverlay.cs
+index b02e202543f9abbbd2677ac571ffbc3e2363ca54..3dd6e74fd8d63bc8cfcc17161a31c1527eaf8e57 100644
+--- a/android/godot/AndroidTouchOverlay.cs
++++ b/android/godot/AndroidTouchOverlay.cs
+@@ -4,15 +4,18 @@ using static Ome.Android.Hosting.AndroidUiText;
+ 
+ public partial class AndroidMain
+ {
+-    private enum Shortcut { Cancel, Menu, Log, Auto, Skip, Screenshot, Library, Toggle }
++    private enum Shortcut { Cancel, Menu, Log, Settings, Auto, Skip, Screenshot, Library, Pad, Toggle }
+ 
+-    private static readonly Shortcut[] LeftShortcuts = [Shortcut.Cancel, Shortcut.Menu, Shortcut.Log];
+-    private static readonly Shortcut[] RightShortcuts = [Shortcut.Auto, Shortcut.Skip, Shortcut.Screenshot, Shortcut.Toggle];
+-    private static readonly Shortcut[] LibraryShortcuts = [Shortcut.Auto, Shortcut.Skip, Shortcut.Screenshot, Shortcut.Library, Shortcut.Toggle];
++    private static readonly Shortcut[] LeftShortcuts = [Shortcut.Cancel, Shortcut.Log, Shortcut.Menu, Shortcut.Settings];
++    private static readonly Shortcut[] RightShortcuts = [Shortcut.Auto, Shortcut.Skip, Shortcut.Screenshot, Shortcut.Pad, Shortcut.Toggle];
++    private static readonly Shortcut[] LibraryShortcuts =
++        [Shortcut.Auto, Shortcut.Skip, Shortcut.Screenshot, Shortcut.Library, Shortcut.Pad, Shortcut.Toggle];
+     private readonly Dictionary<Shortcut, Button> _shortcuts = [];
+     private readonly Dictionary<int, Shortcut> _overlayTouches = [];
+     private Control? _touchOverlay;
+-    private bool _overlayExpanded = true;
++
++    /// <summary>Every floating control is hidden but the small restore handle.</summary>
++    private bool OverlayCollapsed => _overlayPrefs.Hidden || _padEditor != null;
+ 
+     private void CreateTouchOverlay()
+     {
+@@ -20,6 +23,7 @@ public partial class AndroidMain
+         _touchOverlay = new Control { MouseFilter = MouseFilterEnum.Ignore, ZIndex = 5 };
+         AddChild(_touchOverlay);
+         _touchOverlay.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
++        CreateVirtualPad(_touchOverlay);
+         foreach (Shortcut action in Enum.GetValues<Shortcut>())
+         {
+             if (action == Shortcut.Library && _safLibrary == null) continue;
+@@ -48,22 +52,38 @@ public partial class AndroidMain
+     private void LayoutTouchOverlay()
+     {
+         if (_touchOverlay == null || _canvas.Width <= 0) return;
+-        Place(LeftShortcuts, right: false);
+-        Place(!_overlayExpanded ? [Shortcut.Toggle]
+-            : _shortcuts.ContainsKey(Shortcut.Library) ? LibraryShortcuts : RightShortcuts, right: true);
++        var (safeLeft, safeRight) = SafeInsets();
++        LayoutVirtualPad(safeLeft, safeRight);
++        bool collapsed = OverlayCollapsed;
+         foreach (var (action, button) in _shortcuts)
+         {
+-            button.Text = ShortcutLabel(action);
+-            button.Visible = action == Shortcut.Toggle || _overlayExpanded;
++            button.Text = collapsed ? "" : ShortcutLabel(action);
++            button.Visible = _padEditor == null && (!collapsed || action == Shortcut.Toggle);
+         }
++        if (collapsed)
++        {
++            // Hidden: one small handle in the top right corner brings everything back.
++            var handle = _shortcuts[Shortcut.Toggle];
++            int side = InterfacePixels(40), gap = InterfacePixels(10);
++            handle.Icon = AndroidUiStyle.Icon(AndroidPadStyle.RestoreIcon, InterfacePixels(20));
++            handle.VerticalIconAlignment = VerticalAlignment.Center;
++            handle.Size = new Vector2(side * 1.3f, side);
++            handle.Position = new Vector2(Size.X - (float)safeRight - handle.Size.X - gap, gap);
++            return;
++        }
++        bool top = PadShown;
++        double safe = Math.Max(safeLeft, safeRight);
++        Place(LeftShortcuts, right: false);
++        Place(_shortcuts.ContainsKey(Shortcut.Library) ? LibraryShortcuts : RightShortcuts, right: true);
+ 
+         void Place(Shortcut[] actions, bool right)
+         {
+-            AndroidButtonRect[] rects = AndroidStageLayout.Column(_canvas, Size.X, Size.Y, actions.Length, right);
++            AndroidButtonRect[] rects = AndroidStageLayout.Column(_canvas, Size.X, Size.Y, actions.Length, right, top, safe);
+             for (int i = 0; i < rects.Length; i++)
+             {
+                 var button = _shortcuts[actions[i]];
+                 button.Icon = AndroidUiStyle.Icon(ShortcutIcon(actions[i]), InterfacePixels(18));
++                button.VerticalIconAlignment = VerticalAlignment.Top;
+                 button.AddThemeFontSizeOverride("font_size", InterfacePixels(13));
+                 button.AddThemeConstantOverride("h_separation", InterfacePixels(1));
+                 button.Position = new Vector2((float)rects[i].X, (float)rects[i].Y);
+@@ -77,11 +97,13 @@ public partial class AndroidMain
+         Shortcut.Cancel => T("R-Click", "右键"),
+         Shortcut.Menu => T("Menu", "菜单"),
+         Shortcut.Log => T("Log", "历史"),
++        Shortcut.Settings => AndroidPadText.Settings,
+         Shortcut.Auto => T("Auto", "自动"),
+         Shortcut.Skip => T("Skip", "快进"),
+         Shortcut.Screenshot => T("Shot", "截图"),
+         Shortcut.Library => T("Library", "游戏库"),
+-        _ => _overlayExpanded ? T("Hide", "隐藏") : T("Tools", "工具"),
++        Shortcut.Pad => AndroidPadText.Keys,
++        _ => T("Hide", "隐藏"),
+     };
+ 
+     private string ShortcutIcon(Shortcut action) => action switch
+@@ -89,15 +111,18 @@ public partial class AndroidMain
+         Shortcut.Cancel => AndroidUiStyle.MouseIcon,
+         Shortcut.Menu => AndroidUiStyle.MenuIcon,
+         Shortcut.Log => AndroidUiStyle.LogIcon,
++        Shortcut.Settings => AndroidPadStyle.SettingsIcon,
+         Shortcut.Auto => AndroidUiStyle.AutoIcon,
+         Shortcut.Skip => AndroidUiStyle.SkipIcon,
+         Shortcut.Screenshot => AndroidUiStyle.CameraIcon,
+         Shortcut.Library => AndroidUiStyle.LibraryIcon,
+-        _ => _overlayExpanded ? AndroidUiStyle.HideIcon : AndroidUiStyle.ShowIcon,
++        Shortcut.Pad => AndroidPadStyle.PadIcon,
++        _ => AndroidUiStyle.HideIcon,
+     };
+ 
+     private bool RouteOverlay(int finger, Vector2 position, bool down, bool cancelled)
+     {
++        ulong now = Time.GetTicksMsec();
+         if (down && !cancelled)
+         {
+             foreach (var (action, button) in _shortcuts)
+@@ -107,8 +132,9 @@ public partial class AndroidMain
+                 button.SetPressedNoSignal(true);
+                 return true;
+             }
+-            return false;
++            return PressPad(finger, position, now);
+         }
++        if (ReleasePad(finger, now)) return true;
+         if (!_overlayTouches.Remove(finger, out Shortcut captured)) return false;
+         Button target = _shortcuts[captured];
+         if (!cancelled && target.Visible && target.GetGlobalRect().HasPoint(position))
+@@ -117,6 +143,18 @@ public partial class AndroidMain
+         return true;
+     }
+ 
++    /// <summary>A moving finger the overlay owns: a shortcut shows whether lifting would press it, and a pad touch
++    /// follows the d-pad or slides between keys.</summary>
++    private bool RouteOverlayDrag(int finger, Vector2 position)
++    {
++        if (_overlayTouches.TryGetValue(finger, out Shortcut action))
++        {
++            _shortcuts[action].SetPressedNoSignal(_shortcuts[action].GetGlobalRect().HasPoint(position));
++            return true;
++        }
++        return DragPad(finger, position, Time.GetTicksMsec());
++    }
++
+     private void ActivateShortcut(Shortcut action)
+     {
+         switch (action)
+@@ -124,14 +162,13 @@ public partial class AndroidMain
+             case Shortcut.Cancel: RightClick(); break;
+             case Shortcut.Menu: OpenExitConfirmation(); break;
+             case Shortcut.Log: _waits?.MouseWheel(120); break;
++            case Shortcut.Settings: ShowPadSettings(); break;
+             case Shortcut.Auto: _shell?.RequestAutoMessageToggle(); break;
+             case Shortcut.Skip: ToggleSkip(); break;
+             case Shortcut.Screenshot: SaveAndroidScreenshot(); break;
+             case Shortcut.Library: ShowSafLibrary(); break;
+-            case Shortcut.Toggle:
+-                _overlayExpanded = !_overlayExpanded;
+-                LayoutTouchOverlay();
+-                break;
++            case Shortcut.Pad: SetVirtualKeys(!_overlayPrefs.VirtualKeys); break;
++            case Shortcut.Toggle: SetOverlayHidden(!_overlayPrefs.Hidden); break;
+         }
+     }
+ 
+@@ -143,6 +180,7 @@ public partial class AndroidMain
+             {
+                 Shortcut.Skip => _skipHeld,
+                 Shortcut.Auto => _vm?.SkipAndAuto.AutoMessageEnabled == true,
++                Shortcut.Pad => _overlayPrefs.VirtualKeys,
+                 _ => false,
+             };
+             button.SetPressedNoSignal(active || _overlayTouches.ContainsValue(action));
+@@ -151,6 +189,7 @@ public partial class AndroidMain
+ 
+     private void CloseTouchOverlay()
+     {
++        CloseVirtualPad();
+         _touchOverlay?.Hide();
+         _touchOverlay?.QueueFree();
+         _touchOverlay = null;
+diff --git a/android/godot/AndroidWindowDevice.cs b/android/godot/AndroidWindowDevice.cs
+index b073338cebe3fd357c13ddabcdfefc1cd73c49a6..4a78bf74c172d960206fa3d9b72b45dccf2b103f 100644
+--- a/android/godot/AndroidWindowDevice.cs
++++ b/android/godot/AndroidWindowDevice.cs
+@@ -64,7 +64,8 @@ public partial class AndroidMain : IWindowDevice, ICursorDevice
+         if (_gameView == null || _gameViewport == null) return;
+         var logical = _gameViewport.Size;
+         // Reserve room for the shortcut columns on displays that have little natural pillarboxing.
+-        _canvas = AndroidStageLayout.Canvas(Size.X, Size.Y, logical.X, logical.Y);
++        var (safeLeft, safeRight) = SafeInsets();
++        _canvas = AndroidStageLayout.Canvas(Size.X, Size.Y, logical.X, logical.Y, Math.Max(safeLeft, safeRight));
+         _gameView.Position = new Vector2((float)_canvas.X, (float)_canvas.Y);
+         _gameView.Size = new Vector2((float)_canvas.Width, (float)_canvas.Height);
+         LayoutTouchOverlay();
+diff --git a/android/hosting/AndroidOverlayPrefs.cs b/android/hosting/AndroidOverlayPrefs.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..327bc1dcd85674f4fd7936bf1950de290b9639fe
+--- /dev/null
++++ b/android/hosting/AndroidOverlayPrefs.cs
+@@ -0,0 +1,134 @@
++using System.Text;
++using System.Text.Json;
++
++namespace Ome.Engine.Hosting;
++
++/// <summary>
++/// The overlay's per-game settings: whether the virtual pad shows, whether every floating control is hidden, the
++/// controls' opacity level (0 faint, 1 normal, 2 solid) and a custom pad layout (null for the default).
++/// </summary>
++internal sealed record AndroidOverlayPrefs(bool VirtualKeys = false, bool Hidden = false, int Opacity = 1,
++                                           IReadOnlyList<AndroidPadItem>? Layout = null)
++{
++    public const string FileName = "android-overlay.json";
++    public const int MaximumBytes = 64 * 1024;
++    public static readonly float[] OpacityLevels = [0.45f, 0.72f, 0.95f];
++
++    public float Alpha => OpacityLevels[Math.Clamp(Opacity, 0, OpacityLevels.Length - 1)];
++
++    /// <summary>Reads settings leniently: a damaged field takes its default, and a layout with any bad item is
++    /// dropped whole for the default pad.</summary>
++    public static AndroidOverlayPrefs Parse(string? json)
++    {
++        if (string.IsNullOrWhiteSpace(json) || Encoding.UTF8.GetByteCount(json) > MaximumBytes) return new();
++        try
++        {
++            using var document = JsonDocument.Parse(json);
++            JsonElement root = document.RootElement;
++            if (root.ValueKind != JsonValueKind.Object) return new();
++            bool Bool(string name, bool fallback)
++                => root.TryGetProperty(name, out var v) && v.ValueKind is JsonValueKind.True or JsonValueKind.False
++                    ? v.GetBoolean() : fallback;
++            int opacity = root.TryGetProperty("opacity", out var o) && o.TryGetInt32(out int level)
++                ? Math.Clamp(level, 0, OpacityLevels.Length - 1) : 1;
++            return new(Bool("virtualKeys", false), Bool("hidden", false), opacity, ParseLayout(root));
++        }
++        catch (Exception error) when (error is JsonException or InvalidOperationException)
++        {
++            return new();
++        }
++    }
++
++    private static AndroidPadItem[]? ParseLayout(JsonElement root)
++    {
++        if (!root.TryGetProperty("layout", out var layout) || layout.ValueKind != JsonValueKind.Array) return null;
++        if (layout.GetArrayLength() > AndroidPadLayout.MaximumItems) return null;
++        var items = new List<AndroidPadItem>();
++        foreach (JsonElement element in layout.EnumerateArray())
++        {
++            if (element.ValueKind != JsonValueKind.Object
++                || !element.TryGetProperty("kind", out var kindValue) || kindValue.ValueKind != JsonValueKind.String
++                || kindValue.GetString() is not { } kindName
++                || !TryNumber(element, "x", out double x) || !TryNumber(element, "y", out double y)
++                || !TryNumber(element, "size", out double size))
++                return null;
++            AndroidPadItemKind kind;
++            AndroidPadKey key = AndroidPadKey.Up;
++            if (kindName == "dpad") kind = AndroidPadItemKind.DPad;
++            else if (kindName == "key" && element.TryGetProperty("key", out var keyValue)
++                     && keyValue.ValueKind == JsonValueKind.String
++                     && keyValue.GetString() is { } keyName
++                     && Enum.TryParse(keyName, ignoreCase: false, out key)
++                     && Array.IndexOf(AndroidPadKeys.Mappable, key) >= 0)
++                kind = AndroidPadItemKind.Key;
++            else return null;
++            items.Add(AndroidPadLayout.Normalize(new(kind, key, x, y, size)));
++        }
++        return [.. items];
++
++        static bool TryNumber(JsonElement element, string name, out double value)
++        {
++            value = 0;
++            return element.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number
++                   && v.TryGetDouble(out value) && double.IsFinite(value);
++        }
++    }
++
++    public string Serialize()
++    {
++        using var stream = new MemoryStream();
++        using (var writer = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = true }))
++        {
++            writer.WriteStartObject();
++            writer.WriteNumber("version", 1);
++            writer.WriteBoolean("virtualKeys", VirtualKeys);
++            writer.WriteBoolean("hidden", Hidden);
++            writer.WriteNumber("opacity", Math.Clamp(Opacity, 0, OpacityLevels.Length - 1));
++            if (Layout != null)
++            {
++                writer.WriteStartArray("layout");
++                foreach (var raw in Layout.Take(AndroidPadLayout.MaximumItems))
++                {
++                    var item = AndroidPadLayout.Normalize(raw);
++                    writer.WriteStartObject();
++                    writer.WriteString("kind", item.Kind == AndroidPadItemKind.DPad ? "dpad" : "key");
++                    if (item.Kind == AndroidPadItemKind.Key) writer.WriteString("key", item.Key.ToString());
++                    writer.WriteNumber("x", Math.Round(item.X, 4));
++                    writer.WriteNumber("y", Math.Round(item.Y, 4));
++                    writer.WriteNumber("size", Math.Round(item.Size, 4));
++                    writer.WriteEndObject();
++                }
++                writer.WriteEndArray();
++            }
++            writer.WriteEndObject();
++        }
++        return Encoding.UTF8.GetString(stream.ToArray());
++    }
++
++    /// <summary>Loads the settings in <paramref name="directory"/>, or defaults when there are none or they cannot be
++    /// read.</summary>
++    public static AndroidOverlayPrefs Load(string? directory)
++    {
++        if (directory == null) return new();
++        try
++        {
++            var file = new FileInfo(Path.Combine(directory, FileName));
++            if (!file.Exists || file.Length > MaximumBytes) return new();
++            return Parse(File.ReadAllText(file.FullName, Encoding.UTF8));
++        }
++        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
++        {
++            return new();
++        }
++    }
++
++    /// <summary>Writes the settings through a temporary file so a crash never leaves half a file.</summary>
++    public void Save(string directory)
++    {
++        Directory.CreateDirectory(directory);
++        string path = Path.Combine(directory, FileName);
++        string temporary = path + ".tmp";
++        File.WriteAllText(temporary, Serialize(), new UTF8Encoding(false));
++        File.Move(temporary, path, overwrite: true);
++    }
++}
+diff --git a/android/hosting/AndroidPadEditor.cs b/android/hosting/AndroidPadEditor.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4663fbd45a8fc05902f6d492338f168f9b7a85c1
+--- /dev/null
++++ b/android/hosting/AndroidPadEditor.cs
+@@ -0,0 +1,90 @@
++namespace Ome.Engine.Hosting;
++
++/// <summary>
++/// A working copy of the pad layout while the player edits it: move, resize, add, remove and remap controls, then
++/// save or cancel. Nothing reaches the saved layout before <see cref="Result"/> is taken.
++/// </summary>
++internal sealed class AndroidPadEditor
++{
++    public const double ResizeStep = 1.12;
++    private readonly List<AndroidPadItem> _items;
++    private readonly AndroidPadItem[] _defaults;
++
++    public AndroidPadEditor(IReadOnlyList<AndroidPadItem>? saved, IReadOnlyList<AndroidPadItem> defaults)
++    {
++        _defaults = [.. defaults];
++        _items = [.. (saved ?? defaults).Select(AndroidPadLayout.Normalize)];
++        Selected = _items.Count == 0 ? -1 : 0;
++        IsDefault = saved == null;
++    }
++
++    public IReadOnlyList<AndroidPadItem> Items => _items;
++    public int Selected { get; private set; }
++    public bool Changed { get; private set; }
++    /// <summary>Whether the layout equals the default, so saving stores none and the pad keeps following the screen.
++    /// </summary>
++    public bool IsDefault { get; private set; }
++    public bool CanAdd => _items.Count < AndroidPadLayout.MaximumItems;
++
++    public void Select(int index) => Selected = index >= 0 && index < _items.Count ? index : -1;
++
++    /// <summary>Moves the selected control's centre to (<paramref name="x"/>, <paramref name="y"/>), in fractions of
++    /// the screen.</summary>
++    public void MoveTo(double x, double y) => Update(item => item with { X = x, Y = y });
++
++    public void Grow() => Update(item => item with { Size = item.Size * ResizeStep });
++
++    public void Shrink() => Update(item => item with { Size = item.Size / ResizeStep });
++
++    public void Remap(AndroidPadKey key)
++    {
++        if (Array.IndexOf(AndroidPadKeys.Mappable, key) < 0) return;
++        Update(item => item.Kind == AndroidPadItemKind.Key ? item with { Key = key } : item);
++    }
++
++    /// <summary>Adds a button for <paramref name="key"/>, or a d-pad, near the screen's centre and selects it.
++    /// </summary>
++    public bool Add(AndroidPadItemKind kind, AndroidPadKey key = AndroidPadKey.Confirm)
++    {
++        if (!CanAdd || (kind == AndroidPadItemKind.Key && Array.IndexOf(AndroidPadKeys.Mappable, key) < 0)) return false;
++        // Offset each new control a little so several added in a row do not stack exactly.
++        double offset = (_items.Count % 5) * 0.04;
++        _items.Add(AndroidPadLayout.Normalize(new(kind, kind == AndroidPadItemKind.DPad ? AndroidPadKey.Up : key,
++            0.42 + offset, 0.42 + offset, kind == AndroidPadItemKind.DPad ? 0.25 : 0.1)));
++        Selected = _items.Count - 1;
++        Touch(false);
++        return true;
++    }
++
++    public void RemoveSelected()
++    {
++        if (Selected < 0) return;
++        _items.RemoveAt(Selected);
++        Selected = Math.Min(Selected, _items.Count - 1);
++        Touch(false);
++    }
++
++    public void ResetToDefault()
++    {
++        _items.Clear();
++        _items.AddRange(_defaults);
++        Selected = _items.Count == 0 ? -1 : 0;
++        Touch(true);
++    }
++
++    /// <summary>The layout to save: null for the default one.</summary>
++    public IReadOnlyList<AndroidPadItem>? Result => IsDefault ? null : _items.ToArray();
++
++    private void Update(Func<AndroidPadItem, AndroidPadItem> change)
++    {
++        if (Selected < 0) return;
++        _items[Selected] = AndroidPadLayout.Normalize(change(_items[Selected]));
++        Touch(false);
++    }
++
++    private void Touch(bool isDefault)
++    {
++        Changed = true;
++        IsDefault = isDefault;
++    }
++}
+diff --git a/android/hosting/AndroidPadLayout.cs b/android/hosting/AndroidPadLayout.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..819f0b9657c5e696763a755dd5081cf3bd19f9dd
+--- /dev/null
++++ b/android/hosting/AndroidPadLayout.cs
+@@ -0,0 +1,115 @@
++namespace Ome.Engine.Hosting;
++
++internal enum AndroidPadItemKind { DPad, Key }
++
++/// <summary>
++/// One pad control. <see cref="X"/> and <see cref="Y"/> are its centre as fractions of the screen's width and height,
++/// and <see cref="Size"/> its diameter as a fraction of the screen's height, so a layout survives a new resolution
++/// and stays round. <see cref="Key"/> is the key a <see cref="AndroidPadItemKind.Key"/> button sends; a d-pad sends
++/// the four arrows.
++/// </summary>
++internal sealed record AndroidPadItem(AndroidPadItemKind Kind, AndroidPadKey Key, double X, double Y, double Size);
++
++/// <summary>A pad control placed on a screen, in pixels.</summary>
++internal readonly record struct AndroidPadPlacement(double CenterX, double CenterY, double Diameter)
++{
++    public double Radius => Diameter / 2;
++}
++
++internal static class AndroidPadLayout
++{
++    public const int MaximumItems = 24;
++    public const double MinimumKeySize = 0.07, MaximumKeySize = 0.3;
++    public const double MinimumDPadSize = 0.18, MaximumDPadSize = 0.55;
++    /// <summary>A touch this much beyond a button's edge, as a fraction of its radius, still hits it.</summary>
++    public const double HitSlop = 0.15;
++
++    public static double ClampSize(AndroidPadItemKind kind, double size)
++    {
++        if (!double.IsFinite(size)) size = kind == AndroidPadItemKind.DPad ? 0.25 : 0.1;
++        return kind == AndroidPadItemKind.DPad
++            ? Math.Clamp(size, MinimumDPadSize, MaximumDPadSize)
++            : Math.Clamp(size, MinimumKeySize, MaximumKeySize);
++    }
++
++    public static AndroidPadItem Normalize(AndroidPadItem item) => item with
++    {
++        X = double.IsFinite(item.X) ? Math.Clamp(item.X, 0, 1) : 0.5,
++        Y = double.IsFinite(item.Y) ? Math.Clamp(item.Y, 0, 1) : 0.5,
++        Size = ClampSize(item.Kind, item.Size),
++    };
++
++    /// <summary>
++    /// The default pad for a <paramref name="width"/> by <paramref name="height"/> screen whose usable area starts
++    /// <paramref name="safeLeft"/> pixels in from the left and ends <paramref name="safeRight"/> from the right: a d-pad
++    /// with Tab, Q and Space above it at the bottom left, and Z, X, C and Shift in a diamond with PageUp and PageDown
++    /// above them at the bottom right. Sizes follow a 600-pixel-high design.
++    /// </summary>
++    public static AndroidPadItem[] Default(double width, double height, double safeLeft = 0, double safeRight = 0)
++    {
++        if (width <= 0 || height <= 0) return [];
++        double u = height / 600;
++        double margin = 18 * u;
++        var items = new List<AndroidPadItem>();
++        void Add(AndroidPadItemKind kind, AndroidPadKey key, double x, double y, double diameter)
++            => items.Add(new(kind, key, x / width, y / height, diameter / height));
++
++        double padDiameter = 150 * u;
++        double padX = safeLeft + margin + padDiameter / 2, padY = height - margin - padDiameter / 2;
++        Add(AndroidPadItemKind.DPad, AndroidPadKey.Up, padX, padY, padDiameter);
++        double small = 42 * u, smallY = padY - padDiameter / 2 - 10 * u - small / 2;
++        Add(AndroidPadItemKind.Key, AndroidPadKey.Sub1, padX - 48 * u, smallY, small);
++        Add(AndroidPadItemKind.Key, AndroidPadKey.Sub2, padX, smallY, small);
++        Add(AndroidPadItemKind.Key, AndroidPadKey.Sub3, padX + 48 * u, smallY, small);
++
++        double face = 60 * u, spread = 58 * u;
++        double cx = width - safeRight - margin - spread - face / 2, cy = height - margin - spread - face / 2;
++        Add(AndroidPadItemKind.Key, AndroidPadKey.Confirm, cx + spread, cy, face);
++        Add(AndroidPadItemKind.Key, AndroidPadKey.Cancel, cx, cy + spread, face);
++        Add(AndroidPadItemKind.Key, AndroidPadKey.FastForward, cx - spread, cy, face);
++        Add(AndroidPadItemKind.Key, AndroidPadKey.Special, cx, cy - spread, face);
++        double pageY = cy - spread - face / 2 - 10 * u - small / 2;
++        Add(AndroidPadItemKind.Key, AndroidPadKey.PagePrevious, cx - 26 * u, pageY, small);
++        Add(AndroidPadItemKind.Key, AndroidPadKey.PageNext, cx + 26 * u, pageY, small);
++        return [.. items];
++    }
++
++    /// <summary>Where <paramref name="item"/> goes on a screen: its size from the screen's height, its centre moved
++    /// as little as needed to keep it whole inside the usable area.</summary>
++    public static AndroidPadPlacement Place(AndroidPadItem item, double width, double height,
++                                            double safeLeft = 0, double safeRight = 0)
++    {
++        double diameter = Math.Min(ClampSize(item.Kind, item.Size) * height, Math.Min(height, width - safeLeft - safeRight));
++        double r = Math.Max(0, diameter / 2);
++        double x = Clamp(item.X * width, safeLeft + r, width - safeRight - r);
++        double y = Clamp(item.Y * height, r, height - r);
++        return new(x, y, diameter);
++
++        static double Clamp(double v, double lo, double hi) => hi < lo ? (lo + hi) / 2 : Math.Clamp(v, lo, hi);
++    }
++
++    /// <summary>The item under (<paramref name="x"/>, <paramref name="y"/>), nearest first, or -1.</summary>
++    public static int HitTest(IReadOnlyList<AndroidPadItem> items, double width, double height, double x, double y,
++                              double safeLeft = 0, double safeRight = 0)
++    {
++        int best = -1;
++        double bestDistance = double.MaxValue;
++        for (int i = 0; i < items.Count; i++)
++        {
++            var place = Place(items[i], width, height, safeLeft, safeRight);
++            double dx = x - place.CenterX, dy = y - place.CenterY;
++            double distance = Math.Sqrt(dx * dx + dy * dy);
++            if (distance > place.Radius * (1 + HitSlop) || distance >= bestDistance) continue;
++            best = i;
++            bestDistance = distance;
++        }
++        return best;
++    }
++
++    /// <summary>The keys a touch at (<paramref name="x"/>, <paramref name="y"/>) holds on <paramref name="item"/>:
++    /// the d-pad's directions from its centre, or the button's key.</summary>
++    public static AndroidPadKey[] KeysAt(AndroidPadItem item, AndroidPadPlacement place, double x, double y)
++        => item.Kind == AndroidPadItemKind.DPad
++            ? AndroidPadKeys.DirectionsAt(x - place.CenterX, y - place.CenterY, place.Radius * 0.22)
++            : [item.Key];
++}
+diff --git a/android/hosting/AndroidPadText.cs b/android/hosting/AndroidPadText.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3d87ca8ec30d184cf4130af7090966c21f0358d7
+--- /dev/null
++++ b/android/hosting/AndroidPadText.cs
+@@ -0,0 +1,66 @@
++using static Ome.Android.Hosting.AndroidUiText;
++
++namespace Ome.Engine.Hosting;
++
++/// <summary>Every interface string of the virtual pad, its settings and its layout editor, in English and Chinese.
++/// </summary>
++internal static class AndroidPadText
++{
++    /// <summary>What a key usually does in AGE games.</summary>
++    public static string Caption(AndroidPadKey key) => key switch
++    {
++        AndroidPadKey.Confirm or AndroidPadKey.Enter => T("OK", "决定"),
++        AndroidPadKey.Cancel or AndroidPadKey.Escape => T("Cancel", "取消"),
++        AndroidPadKey.FastForward or AndroidPadKey.Backspace or AndroidPadKey.Control => T("Skip", "快进"),
++        AndroidPadKey.Special => T("Special", "特殊"),
++        AndroidPadKey.PagePrevious => T("Prev", "前切换"),
++        AndroidPadKey.PageNext => T("Next", "次切换"),
++        AndroidPadKey.Sub1 => T("Sub 1", "副键1"),
++        AndroidPadKey.Sub2 => T("Sub 2", "副键2"),
++        AndroidPadKey.Sub3 => T("Sub 3", "副键3"),
++        AndroidPadKey.Up => T("Up", "上"),
++        AndroidPadKey.Down => T("Down", "下"),
++        AndroidPadKey.Left => T("Left", "左"),
++        AndroidPadKey.Right => T("Right", "右"),
++        _ => "",
++    };
++
++    public static string Settings => T("Settings", "设置");
++    public static string Keys => T("Keys", "按键");
++    public static string Show => T("Show", "显示");
++    public static string KeysOn => T("Virtual keys on", "虚拟按键已开启");
++    public static string KeysOff => T("Virtual keys off", "虚拟按键已关闭");
++    public static string Hidden => T("Buttons hidden. Tap ··· at the top right to bring them back.",
++                                     "悬浮按钮已隐藏，点右上角「···」恢复");
++    public static string SettingsTitle => T("Touch controls", "悬浮按键设置");
++    public static string VirtualKeys => T("Virtual keys", "虚拟按键");
++    public static string Off => T("Off", "关闭");
++    public static string On => T("On", "开启");
++    public static string Opacity => T("Button opacity", "按钮不透明度");
++    public static string[] OpacityLevels => [T("Faint", "淡"), T("Medium", "适中"), T("Clear", "清晰")];
++    public static string Customize => T("Customize key layout…", "自定义按键布局…");
++    public static string SettingsHint => T(
++        "The keys send the keyboard keys the game reads: arrows move, Z confirms, X cancels, hold C to skip; "
++        + "the rest match the game's key settings. The layout editor moves, resizes, adds, removes and remaps keys "
++        + "for each game.",
++        "按键发送的是游戏认的键盘键：方向键移动，Z 决定、X 取消、按住 C 快进，其余对应游戏「按键设置」里的键。"
++        + "在自定义布局里可拖动位置、调整大小、增删按键和改键，按游戏分别保存。");
++    public static string Done => T("Done", "完成");
++    public static string AddKey => T("Add key", "添加按键");
++    public static string AddDPad => T("Add d-pad", "添加方向键");
++    public static string Reset => T("Default", "恢复默认");
++    public static string Cancel => T("Cancel", "取消");
++    public static string Save => T("Save", "保存");
++    public static string Smaller => T("Smaller", "缩小");
++    public static string Larger => T("Larger", "放大");
++    public static string Remap => T("Key", "改键");
++    public static string RemapTo(AndroidPadKey key) => T($"Key: {AndroidPadKeys.Cap(key)} {Caption(key)}",
++                                                         $"改键：{AndroidPadKeys.Cap(key)} {Caption(key)}");
++    public static string Delete => T("Delete", "删除");
++    public static string EditorHint => T("Drag keys to move them; select one to resize, remap or delete it. The game is paused.",
++                                         "拖动按键调整位置；点选后可缩放、改键或删除。编辑时游戏暂停。");
++    public static string ChooseNewKey => T("Which key to add", "添加哪个键");
++    public static string ChooseRemap => T("Change to which key", "改成哪个键");
++    public static string Saved => T("Key layout saved", "按键布局已保存");
++    public static string Restored => T("Default key layout restored", "已恢复默认按键布局");
++}
+diff --git a/android/hosting/AndroidStageLayout.cs b/android/hosting/AndroidStageLayout.cs
+index 0638726ea56c5e735028fece2c287f7bb594010f..0d516f241ecd741ef9806dc99477bb3f931eda48 100644
+--- a/android/hosting/AndroidStageLayout.cs
++++ b/android/hosting/AndroidStageLayout.cs
+@@ -13,27 +13,33 @@ internal static class AndroidStageLayout
+     public static int Pixels(int pixels, double screenHeight)
+         => Math.Max(1, (int)Math.Round(pixels * Math.Max(0.65, screenHeight / 600)));
+ 
+-    public static AndroidCanvasRect Canvas(double screenWidth, double screenHeight, int logicalWidth, int logicalHeight)
++    /// <param name="safe">The wider of the display cutouts on the left and right, which both gutters leave clear.
++    /// </param>
++    public static AndroidCanvasRect Canvas(double screenWidth, double screenHeight, int logicalWidth, int logicalHeight,
++                                           double safe = 0)
+     {
+-        double gutter = Math.Min(Pixels(84, screenHeight), screenWidth / 4);
++        double gutter = Math.Min(Pixels(84, screenHeight) + Math.Max(0, safe), screenWidth / 4);
+         var fit = AndroidCanvasRect.Fit(screenWidth - 2 * gutter, screenHeight, logicalWidth, logicalHeight);
+         return fit with { X = fit.X + gutter };
+     }
+ 
+-    /// <summary>A column of <paramref name="count"/> buttons, centred on the screen's height in the bar left or right of
+-    /// the canvas.</summary>
++    /// <summary>A column of <paramref name="count"/> buttons in the bar left or right of the canvas, centred on the
++    /// screen's height, or compact from its top when <paramref name="top"/> leaves the bottom to the virtual pad. Both
++    /// stay clear of a display cutout <paramref name="safe"/> pixels wide.</summary>
+     public static AndroidButtonRect[] Column(AndroidCanvasRect canvas, double screenWidth, double screenHeight,
+-                                             int count, bool right)
++                                             int count, bool right, bool top = false, double safe = 0)
+     {
+         if (count <= 0 || canvas.Width <= 0) return [];
+-        double margin = Math.Min(Pixels(8, screenHeight), canvas.X / 4);
+-        double width = Math.Max(0, Math.Min(Pixels(92, screenHeight), canvas.X - 2 * margin));
+-        double height = Math.Min(Pixels(68, screenHeight), (screenHeight - (count - 1) * margin) / count);
+-        double x = (canvas.X - width) / 2;
++        safe = Math.Clamp(safe, 0, canvas.X / 2);
++        double bar = canvas.X - safe;
++        double margin = Math.Min(Pixels(8, screenHeight), bar / 4);
++        double width = Math.Max(0, Math.Min(Pixels(92, screenHeight), bar - 2 * margin));
++        double height = Math.Min(Pixels(top ? 48 : 68, screenHeight), (screenHeight - (count - 1) * margin) / count);
++        double x = safe + (bar - width) / 2;
+         if (right) x = screenWidth - x - width;
+-        double top = (screenHeight - (count * height + (count - 1) * margin)) / 2;
++        double first = top ? margin : (screenHeight - (count * height + (count - 1) * margin)) / 2;
+         var rects = new AndroidButtonRect[count];
+-        for (int i = 0; i < count; i++) rects[i] = new AndroidButtonRect(x, top + i * (height + margin), width, height);
++        for (int i = 0; i < count; i++) rects[i] = new AndroidButtonRect(x, first + i * (height + margin), width, height);
+         return rects;
+     }
+ }
+diff --git a/android/hosting/AndroidVirtualPad.cs b/android/hosting/AndroidVirtualPad.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a9446bc637be3c10de847e615294e545cb8229c3
+--- /dev/null
++++ b/android/hosting/AndroidVirtualPad.cs
+@@ -0,0 +1,214 @@
++namespace Ome.Engine.Hosting;
++
++/// <summary>
++/// The virtual pad's keys. Each sends one Win32 virtual key through the same path as a physical keyboard, so both the
++/// scripts' logical actions (ops 0xff/0x100, which read the keyboard-to-action table) and direct key polls (op 0x10e,
++/// GetAsyncKeyState) see it. The native input manager binds the arrows to actions 0-3, Enter to 4, Space to 5 and
++/// Backspace to 6; SYSTEM4 adds Z to action 4 (confirm), C and Ctrl to 6 (held fast-forward), X to 7 (cancel), PageUp
++/// and PageDown to 8 and 9. Later games add Shift, Tab and Q on their key settings page.
++/// </summary>
++public enum AndroidPadKey
++{
++    Up, Down, Left, Right,
++    Confirm, Cancel, FastForward, Special,
++    PagePrevious, PageNext,
++    Sub1, Sub2, Sub3,
++    Enter, Escape, Backspace, Control,
++}
++
++internal static class AndroidPadKeys
++{
++    public static readonly AndroidPadKey[] Directions =
++        [AndroidPadKey.Up, AndroidPadKey.Down, AndroidPadKey.Left, AndroidPadKey.Right];
++
++    public static readonly AndroidPadKey[] Actions =
++    [
++        AndroidPadKey.Confirm, AndroidPadKey.Cancel, AndroidPadKey.FastForward, AndroidPadKey.Special,
++        AndroidPadKey.PagePrevious, AndroidPadKey.PageNext, AndroidPadKey.Sub1, AndroidPadKey.Sub2, AndroidPadKey.Sub3,
++    ];
++
++    /// <summary>Every key a pad button may send, in the order the mapping list shows them.</summary>
++    public static readonly AndroidPadKey[] Mappable =
++    [
++        AndroidPadKey.Confirm, AndroidPadKey.Cancel, AndroidPadKey.FastForward, AndroidPadKey.Special,
++        AndroidPadKey.PagePrevious, AndroidPadKey.PageNext, AndroidPadKey.Sub1, AndroidPadKey.Sub2, AndroidPadKey.Sub3,
++        AndroidPadKey.Enter, AndroidPadKey.Escape, AndroidPadKey.Backspace, AndroidPadKey.Control,
++        AndroidPadKey.Up, AndroidPadKey.Down, AndroidPadKey.Left, AndroidPadKey.Right,
++    ];
++
++    public static int VirtualKey(AndroidPadKey key) => key switch
++    {
++        AndroidPadKey.Up => 0x26,
++        AndroidPadKey.Down => 0x28,
++        AndroidPadKey.Left => 0x25,
++        AndroidPadKey.Right => 0x27,
++        AndroidPadKey.Confirm => 0x5a, // Z
++        AndroidPadKey.Cancel => 0x58, // X
++        AndroidPadKey.FastForward => 0x43, // C
++        AndroidPadKey.Special => 0x10, // Shift
++        AndroidPadKey.PagePrevious => 0x21, // PageUp
++        AndroidPadKey.PageNext => 0x22, // PageDown
++        AndroidPadKey.Sub1 => 0x09, // Tab
++        AndroidPadKey.Sub2 => 0x51, // Q
++        AndroidPadKey.Sub3 => 0x20, // Space
++        AndroidPadKey.Enter => 0x0d,
++        AndroidPadKey.Escape => 0x1b, // sent to the game; the shell's own Esc opens the exit menu instead
++        AndroidPadKey.Backspace => 0x08,
++        AndroidPadKey.Control => 0x11,
++        _ => throw new ArgumentOutOfRangeException(nameof(key)),
++    };
++
++    /// <summary>The key cap, as the games print it next to their prompts.</summary>
++    public static string Cap(AndroidPadKey key) => key switch
++    {
++        AndroidPadKey.Confirm => "Z",
++        AndroidPadKey.Cancel => "X",
++        AndroidPadKey.FastForward => "C",
++        AndroidPadKey.Special => "Shift",
++        AndroidPadKey.PagePrevious => "PgUp",
++        AndroidPadKey.PageNext => "PgDn",
++        AndroidPadKey.Sub1 => "Tab",
++        AndroidPadKey.Sub2 => "Q",
++        AndroidPadKey.Sub3 => "Space",
++        AndroidPadKey.Enter => "Enter",
++        AndroidPadKey.Escape => "Esc",
++        AndroidPadKey.Backspace => "BS",
++        AndroidPadKey.Control => "Ctrl",
++        AndroidPadKey.Up => "↑",
++        AndroidPadKey.Down => "↓",
++        AndroidPadKey.Left => "←",
++        AndroidPadKey.Right => "→",
++        _ => "",
++    };
++
++    /// <summary>
++    /// The directions a d-pad touch at (<paramref name="dx"/>, <paramref name="dy"/>) from the pad's centre holds:
++    /// none inside the dead zone, else one of eight 45-degree sectors, a diagonal holding two keys. Y grows downward.
++    /// </summary>
++    public static AndroidPadKey[] DirectionsAt(double dx, double dy, double deadZone)
++    {
++        if (dx * dx + dy * dy <= deadZone * deadZone) return [];
++        double degrees = Math.Atan2(-dy, dx) * 180 / Math.PI; // 0 right, 90 up
++        int sector = (int)Math.Floor(((degrees + 360 + 22.5) % 360) / 45);
++        return sector switch
++        {
++            0 => [AndroidPadKey.Right],
++            1 => [AndroidPadKey.Up, AndroidPadKey.Right],
++            2 => [AndroidPadKey.Up],
++            3 => [AndroidPadKey.Up, AndroidPadKey.Left],
++            4 => [AndroidPadKey.Left],
++            5 => [AndroidPadKey.Down, AndroidPadKey.Left],
++            6 => [AndroidPadKey.Down],
++            _ => [AndroidPadKey.Down, AndroidPadKey.Right],
++        };
++    }
++}
++
++/// <summary>
++/// Which pad keys each finger holds, and the key edges that result. Several fingers may hold the same key, and a key a
++/// physical keyboard already holds sends no edge of its own (<paramref name="heldElsewhere"/>). A key released within
++/// <see cref="MinimumHoldMs"/> of its press stays down until <see cref="Tick"/> reaches that time, so games that poll
++/// the held state at frame rate still see a short tap.
++/// </summary>
++internal sealed class AndroidVirtualPad(Action<int, bool> key, Func<int, bool> heldElsewhere)
++{
++    public const ulong MinimumHoldMs = AndroidInputRouter.MinimumHoldMs;
++    private readonly Dictionary<int, HashSet<AndroidPadKey>> _fingers = [];
++    private readonly Dictionary<AndroidPadKey, ulong> _down = [];
++    private readonly HashSet<AndroidPadKey> _pendingUp = [];
++
++    /// <summary>Whether <paramref name="finger"/> is a pad touch, even one that holds no key right now.</summary>
++    public bool Owns(int finger) => _fingers.ContainsKey(finger);
++
++    /// <summary>Whether the pad holds <paramref name="virtualKey"/> down in the engine.</summary>
++    public bool HoldsVirtualKey(int virtualKey) => _down.Keys.Any(k => AndroidPadKeys.VirtualKey(k) == virtualKey);
++
++    /// <summary>Whether a finger holds <paramref name="padKey"/>, for drawing it pressed.</summary>
++    public bool IsPressed(AndroidPadKey padKey) => _fingers.Values.Any(keys => keys.Contains(padKey));
++
++    public bool Any => _fingers.Count != 0 || _down.Count != 0;
++
++    /// <summary>Starts or moves a pad touch: <paramref name="finger"/> now holds exactly <paramref name="keys"/>.</summary>
++    public void Set(int finger, IEnumerable<AndroidPadKey> keys, ulong now)
++    {
++        var next = keys.ToHashSet();
++        if (!_fingers.TryGetValue(finger, out var held)) _fingers[finger] = held = [];
++        var released = held.Except(next).ToArray();
++        var pressed = next.Except(held).ToArray();
++        held.Clear();
++        held.UnionWith(next);
++        foreach (var padKey in released) ReleaseIfUnheld(padKey, now);
++        foreach (var padKey in pressed) Press(padKey, now);
++    }
++
++    /// <summary>Ends a pad touch, releasing what it held.</summary>
++    public void Release(int finger, ulong now)
++    {
++        if (!_fingers.Remove(finger, out var held)) return;
++        foreach (var padKey in held) ReleaseIfUnheld(padKey, now);
++    }
++
++    /// <summary>Ends every pad touch with ordinary key-up edges, as when the pad is hidden.</summary>
++    public void ReleaseAll(ulong now)
++    {
++        foreach (int finger in _fingers.Keys.ToArray()) Release(finger, now);
++    }
++
++    public void Tick(ulong now)
++    {
++        foreach (var padKey in _pendingUp.ToArray())
++        {
++            if (now - _down[padKey] < MinimumHoldMs) continue;
++            _pendingUp.Remove(padKey);
++            SendUp(padKey);
++        }
++    }
++
++    /// <summary>
++    /// Forgets every touch and returns the virtual keys still down in the engine, for the caller to clear without
++    /// edges (a dialog, the app pausing): no key-up is sent.
++    /// </summary>
++    public int[] TakeForSilentClear()
++    {
++        int[] keys = _down.Keys.Select(AndroidPadKeys.VirtualKey).Distinct().ToArray();
++        _fingers.Clear();
++        _down.Clear();
++        _pendingUp.Clear();
++        return keys;
++    }
++
++    private void Press(AndroidPadKey padKey, ulong now)
++    {
++        if (_down.ContainsKey(padKey))
++        {
++            // Still down: either held by another finger, or a short tap's release is pending. Finish the pending tap
++            // first so the second press has its own edge.
++            if (!_pendingUp.Remove(padKey)) return;
++            SendUp(padKey);
++        }
++        _down[padKey] = now;
++        int virtualKey = AndroidPadKeys.VirtualKey(padKey);
++        if (!heldElsewhere(virtualKey) && !OtherPadKeyHolds(padKey, virtualKey)) key(virtualKey, true);
++    }
++
++    private void ReleaseIfUnheld(AndroidPadKey padKey, ulong now)
++    {
++        if (IsPressed(padKey) || !_down.TryGetValue(padKey, out ulong at)) return;
++        if (now - at < MinimumHoldMs)
++        {
++            _pendingUp.Add(padKey);
++            return;
++        }
++        SendUp(padKey);
++    }
++
++    private void SendUp(AndroidPadKey padKey)
++    {
++        _down.Remove(padKey);
++        int virtualKey = AndroidPadKeys.VirtualKey(padKey);
++        if (!heldElsewhere(virtualKey) && !OtherPadKeyHolds(padKey, virtualKey)) key(virtualKey, false);
++    }
++
++    private bool OtherPadKeyHolds(AndroidPadKey padKey, int virtualKey)
++        => _down.Keys.Any(k => k != padKey && AndroidPadKeys.VirtualKey(k) == virtualKey);
++}
+diff --git a/android/tests/AndroidVirtualPadTests.cs b/android/tests/AndroidVirtualPadTests.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..49e25f5d05f1e5b7c3135a66b55e145b3a0313c1
+--- /dev/null
++++ b/android/tests/AndroidVirtualPadTests.cs
+@@ -0,0 +1,439 @@
++using Ome.Engine.Hosting;
++
++public sealed class AndroidVirtualPadTests
++{
++    private readonly List<(int Key, bool Down)> _edges = [];
++    private readonly HashSet<int> _keyboard = [];
++
++    private AndroidVirtualPad Pad() => new((key, down) => _edges.Add((key, down)), _keyboard.Contains);
++
++    [Theory]
++    [InlineData(AndroidPadKey.Up, 0x26)]
++    [InlineData(AndroidPadKey.Down, 0x28)]
++    [InlineData(AndroidPadKey.Left, 0x25)]
++    [InlineData(AndroidPadKey.Right, 0x27)]
++    [InlineData(AndroidPadKey.Confirm, 0x5a)]
++    [InlineData(AndroidPadKey.Cancel, 0x58)]
++    [InlineData(AndroidPadKey.FastForward, 0x43)]
++    [InlineData(AndroidPadKey.Special, 0x10)]
++    [InlineData(AndroidPadKey.PagePrevious, 0x21)]
++    [InlineData(AndroidPadKey.PageNext, 0x22)]
++    [InlineData(AndroidPadKey.Sub1, 0x09)]
++    [InlineData(AndroidPadKey.Sub2, 0x51)]
++    [InlineData(AndroidPadKey.Sub3, 0x20)]
++    [InlineData(AndroidPadKey.Enter, 0x0d)]
++    [InlineData(AndroidPadKey.Escape, 0x1b)]
++    [InlineData(AndroidPadKey.Backspace, 0x08)]
++    [InlineData(AndroidPadKey.Control, 0x11)]
++    public void EachPadKeySendsTheWin32KeyTheEngineBinds(AndroidPadKey key, int virtualKey)
++    {
++        Assert.Equal(virtualKey, AndroidPadKeys.VirtualKey(key));
++        Assert.Contains(key, AndroidPadKeys.Mappable);
++        Assert.NotEqual("", AndroidPadKeys.Cap(key));
++    }
++
++    [Fact]
++    public void TheSystem4KeysReachTheirLogicalActions()
++    {
++        // SYSTEM4's mapping (docs/engine-re.md, "Logical input-action configuration"): Z confirm, C fast-forward,
++        // X cancel, PageUp and PageDown 8 and 9, over the native arrows.
++        var bindings = new Ome.Engine.Model.InputBindings();
++        bindings.SetActionCount(10);
++        bindings.MapKeyboardScanCode(4, 0x2c);
++        bindings.MapKeyboardScanCode(6, 0x2e);
++        bindings.MapKeyboardScanCode(7, 0x2d);
++        bindings.MapKeyboardScanCode(8, 0xc9);
++        bindings.MapKeyboardScanCode(9, 0xd1);
++        (AndroidPadKey Key, int Action)[] expected =
++        [
++            (AndroidPadKey.Up, 0), (AndroidPadKey.Right, 1), (AndroidPadKey.Down, 2), (AndroidPadKey.Left, 3),
++            (AndroidPadKey.Confirm, 4), (AndroidPadKey.Sub3, 5), (AndroidPadKey.FastForward, 6),
++            (AndroidPadKey.Cancel, 7), (AndroidPadKey.PagePrevious, 8), (AndroidPadKey.PageNext, 9),
++        ];
++        foreach (var (key, action) in expected)
++            Assert.Equal(action, bindings.KeyboardAction(AndroidPadKeys.VirtualKey(key)));
++    }
++
++    [Theory]
++    [InlineData(10, 0, new[] { AndroidPadKey.Right })]
++    [InlineData(-10, 0, new[] { AndroidPadKey.Left })]
++    [InlineData(0, -10, new[] { AndroidPadKey.Up })]
++    [InlineData(0, 10, new[] { AndroidPadKey.Down })]
++    [InlineData(10, -10, new[] { AndroidPadKey.Up, AndroidPadKey.Right })]
++    [InlineData(-10, 10, new[] { AndroidPadKey.Down, AndroidPadKey.Left })]
++    [InlineData(10, -2, new[] { AndroidPadKey.Right })]
++    [InlineData(1, 1, new AndroidPadKey[0])]
++    public void TheDPadHasEightSectorsAndADeadZone(double dx, double dy, AndroidPadKey[] keys)
++        => Assert.Equal(keys.Order(), AndroidPadKeys.DirectionsAt(dx, dy, 3).Order());
++
++    [Fact]
++    public void HoldingAndReleasingSendsOneEdgeEach()
++    {
++        var pad = Pad();
++        pad.Set(1, [AndroidPadKey.Confirm], 0);
++        pad.Tick(500);
++        Assert.Equal([(0x5a, true)], _edges);
++        pad.Release(1, 600);
++        Assert.Equal([(0x5a, true), (0x5a, false)], _edges);
++        Assert.False(pad.Any);
++    }
++
++    [Fact]
++    public void AShortTapStaysDownForTheMinimumHold()
++    {
++        var pad = Pad();
++        pad.Set(1, [AndroidPadKey.Cancel], 100);
++        pad.Release(1, 101);
++        pad.Tick(147);
++        Assert.Equal([(0x58, true)], _edges);
++        pad.Tick(148);
++        Assert.Equal([(0x58, true), (0x58, false)], _edges);
++    }
++
++    [Fact]
++    public void ARepeatedTapFinishesThePendingReleaseFirst()
++    {
++        var pad = Pad();
++        pad.Set(1, [AndroidPadKey.Confirm], 0);
++        pad.Release(1, 5);
++        pad.Set(2, [AndroidPadKey.Confirm], 10);
++        Assert.Equal([(0x5a, true), (0x5a, false), (0x5a, true)], _edges);
++    }
++
++    [Fact]
++    public void TwoFingersHoldIndependentKeysTogether()
++    {
++        var pad = Pad();
++        pad.Set(1, [AndroidPadKey.Right], 0);
++        pad.Set(2, [AndroidPadKey.FastForward], 10);
++        pad.Release(1, 200);
++        Assert.True(pad.IsPressed(AndroidPadKey.FastForward));
++        pad.Release(2, 300);
++        Assert.Equal([(0x27, true), (0x43, true), (0x27, false), (0x43, false)], _edges);
++    }
++
++    [Fact]
++    public void TwoFingersOnOneKeyReleaseItOnlyWhenBothLift()
++    {
++        var pad = Pad();
++        pad.Set(1, [AndroidPadKey.Confirm], 0);
++        pad.Set(2, [AndroidPadKey.Confirm], 0);
++        pad.Release(1, 100);
++        Assert.Equal([(0x5a, true)], _edges);
++        pad.Release(2, 100);
++        Assert.Equal([(0x5a, true), (0x5a, false)], _edges);
++    }
++
++    [Fact]
++    public void SlidingTheDPadChangesOnlyTheDirectionsThatChange()
++    {
++        var pad = Pad();
++        pad.Set(1, [AndroidPadKey.Up], 0);
++        pad.Set(1, [AndroidPadKey.Up, AndroidPadKey.Right], 100);
++        pad.Set(1, [AndroidPadKey.Right], 200);
++        pad.Set(1, [], 300);
++        Assert.Equal([(0x26, true), (0x27, true), (0x26, false), (0x27, false)], _edges);
++        Assert.True(pad.Owns(1));
++        pad.Release(1, 400);
++        Assert.False(pad.Owns(1));
++    }
++
++    [Fact]
++    public void AKeyTheKeyboardHoldsSendsNoEdgeOfItsOwn()
++    {
++        var pad = Pad();
++        _keyboard.Add(0x5a);
++        pad.Set(1, [AndroidPadKey.Confirm], 0);
++        pad.Release(1, 100);
++        Assert.Empty(_edges);
++    }
++
++    [Fact]
++    public void TwoPadKeysSharingAVirtualKeyShareItsEdges()
++    {
++        var pad = Pad();
++        pad.Set(1, [AndroidPadKey.Up], 0);
++        pad.Set(2, [AndroidPadKey.Up], 0);
++        Assert.True(pad.HoldsVirtualKey(0x26));
++        pad.Release(1, 100);
++        pad.Release(2, 100);
++        Assert.Equal([(0x26, true), (0x26, false)], _edges);
++    }
++
++    [Fact]
++    public void ASilentClearForgetsEverythingWithoutEdges()
++    {
++        var pad = Pad();
++        pad.Set(1, [AndroidPadKey.Left, AndroidPadKey.Up], 0);
++        pad.Set(2, [AndroidPadKey.Confirm], 0);
++        pad.Release(2, 1); // pending release
++        _edges.Clear();
++        int[] cleared = pad.TakeForSilentClear();
++        Assert.Equal(new[] { 0x25, 0x26, 0x5a }, cleared.Order());
++        Assert.False(pad.Any);
++        pad.Tick(1000);
++        pad.Release(1, 1000);
++        Assert.Empty(_edges);
++    }
++
++    [Fact]
++    public void ReleaseAllSendsOrdinaryReleases()
++    {
++        var pad = Pad();
++        pad.Set(1, [AndroidPadKey.Down], 0);
++        pad.Set(2, [AndroidPadKey.Special], 0);
++        pad.ReleaseAll(500);
++        Assert.Equal(4, _edges.Count);
++        Assert.False(pad.Any);
++    }
++}
++
++public sealed class AndroidPadLayoutTests
++{
++    [Theory]
++    [InlineData(1920, 1080)]
++    [InlineData(2400, 1080)]
++    [InlineData(1024, 768)]
++    [InlineData(1280, 720)]
++    public void TheDefaultPadFitsOnScreenWithoutOverlaps(double width, double height)
++    {
++        var items = AndroidPadLayout.Default(width, height, 30, 30);
++        Assert.Equal(10, items.Length);
++        Assert.Single(items, item => item.Kind == AndroidPadItemKind.DPad);
++        Assert.Equal(AndroidPadKeys.Actions.Order(), items.Where(i => i.Kind == AndroidPadItemKind.Key).Select(i => i.Key).Order());
++        var places = items.Select(item => AndroidPadLayout.Place(item, width, height, 30, 30)).ToArray();
++        foreach (var p in places)
++        {
++            Assert.InRange(p.CenterX - p.Radius, 29.9, width);
++            Assert.InRange(p.CenterX + p.Radius, 0, width - 29.9);
++            Assert.InRange(p.CenterY - p.Radius, 0, height);
++            Assert.InRange(p.CenterY + p.Radius, 0, height);
++        }
++        for (int i = 0; i < places.Length; i++)
++            for (int j = i + 1; j < places.Length; j++)
++            {
++                double dx = places[i].CenterX - places[j].CenterX, dy = places[i].CenterY - places[j].CenterY;
++                Assert.True(Math.Sqrt(dx * dx + dy * dy) >= places[i].Radius + places[j].Radius - 0.01, $"{i} overlaps {j}");
++            }
++    }
++
++    [Fact]
++    public void AControlNearTheEdgeIsPulledBackInsideOnAnotherScreen()
++    {
++        var item = new AndroidPadItem(AndroidPadItemKind.Key, AndroidPadKey.Confirm, 1, 1, 0.2);
++        var place = AndroidPadLayout.Place(item, 800, 600, 0, 40);
++        Assert.Equal(800 - 40 - 60, place.CenterX, 3);
++        Assert.Equal(600 - 60, place.CenterY, 3);
++    }
++
++    [Fact]
++    public void HitTestingPrefersTheNearestControlAndAllowsSomeSlop()
++    {
++        AndroidPadItem[] items =
++        [
++            new(AndroidPadItemKind.Key, AndroidPadKey.Confirm, 0.5, 0.5, 0.1),
++            new(AndroidPadItemKind.Key, AndroidPadKey.Cancel, 0.6, 0.5, 0.1),
++        ];
++        Assert.Equal(0, AndroidPadLayout.HitTest(items, 1000, 1000, 500, 500));
++        Assert.Equal(1, AndroidPadLayout.HitTest(items, 1000, 1000, 590, 500));
++        Assert.Equal(0, AndroidPadLayout.HitTest(items, 1000, 1000, 500, 556)); // within 15 % slop
++        Assert.Equal(-1, AndroidPadLayout.HitTest(items, 1000, 1000, 500, 600));
++    }
++
++    [Fact]
++    public void ADPadTouchHoldsDirectionsAndAButtonItsKey()
++    {
++        var dpad = new AndroidPadItem(AndroidPadItemKind.DPad, AndroidPadKey.Up, 0.5, 0.5, 0.3);
++        var place = AndroidPadLayout.Place(dpad, 1000, 1000);
++        Assert.Equal([AndroidPadKey.Left], AndroidPadLayout.KeysAt(dpad, place, 380, 500));
++        Assert.Empty(AndroidPadLayout.KeysAt(dpad, place, 505, 500));
++        var key = dpad with { Kind = AndroidPadItemKind.Key, Key = AndroidPadKey.Sub2 };
++        Assert.Equal([AndroidPadKey.Sub2], AndroidPadLayout.KeysAt(key, place, 0, 0));
++    }
++
++    [Fact]
++    public void ColumnsStayClearOfADisplayCutout()
++    {
++        var canvas = AndroidStageLayout.Canvas(2400, 1080, 1280, 720, safe: 90);
++        var left = AndroidStageLayout.Column(canvas, 2400, 1080, 4, right: false, safe: 90);
++        var right = AndroidStageLayout.Column(canvas, 2400, 1080, 5, right: true, safe: 90);
++        Assert.All(left, r => Assert.True(r.X >= 90 && r.X + r.Width <= canvas.X));
++        Assert.All(right, r => Assert.True(r.X >= canvas.X + canvas.Width && r.X + r.Width <= 2400 - 90));
++    }
++
++    [Theory]
++    [InlineData(1920, 1080, 1280, 720)]
++    [InlineData(2400, 1080, 800, 600)]
++    [InlineData(1024, 768, 800, 600)]
++    public void TopAlignedColumnsClearTheDefaultPad(double width, double height, int logicalWidth, int logicalHeight)
++    {
++        var canvas = AndroidStageLayout.Canvas(width, height, logicalWidth, logicalHeight);
++        var pad = AndroidPadLayout.Default(width, height)
++            .Select(item => AndroidPadLayout.Place(item, width, height)).ToArray();
++        foreach (bool right in new[] { false, true })
++        {
++            var rects = AndroidStageLayout.Column(canvas, width, height, right ? 6 : 4, right, top: true);
++            Assert.True(rects[0].Y < height * 0.03);
++            foreach (var rect in rects)
++                foreach (var key in pad)
++                {
++                    bool apart = rect.X > key.CenterX + key.Radius || rect.X + rect.Width < key.CenterX - key.Radius
++                                 || rect.Y > key.CenterY + key.Radius || rect.Y + rect.Height < key.CenterY - key.Radius;
++                    Assert.True(apart, $"{rect} covers a pad key at {key}");
++                }
++        }
++    }
++}
++
++public sealed class AndroidOverlayPrefsTests
++{
++    [Fact]
++    public void DefaultsShowTheToolsButNotThePad()
++    {
++        var prefs = AndroidOverlayPrefs.Parse(null);
++        Assert.False(prefs.VirtualKeys);
++        Assert.False(prefs.Hidden);
++        Assert.Equal(1, prefs.Opacity);
++        Assert.Null(prefs.Layout);
++    }
++
++    [Fact]
++    public void SettingsAndALayoutRoundTrip()
++    {
++        var prefs = new AndroidOverlayPrefs(true, true, 2,
++        [
++            new(AndroidPadItemKind.DPad, AndroidPadKey.Up, 0.1, 0.8, 0.3),
++            new(AndroidPadItemKind.Key, AndroidPadKey.Escape, 0.9, 0.85, 0.12),
++        ]);
++        var read = AndroidOverlayPrefs.Parse(prefs.Serialize());
++        Assert.True(read.VirtualKeys);
++        Assert.True(read.Hidden);
++        Assert.Equal(2, read.Opacity);
++        Assert.Equal(prefs.Layout, read.Layout);
++    }
++
++    [Fact]
++    public void SaveAndLoadUseTheGameDirectory()
++    {
++        string directory = Path.Combine(Path.GetTempPath(), "ome-overlay-" + Guid.NewGuid().ToString("N"));
++        try
++        {
++            Assert.Equal(new AndroidOverlayPrefs(), AndroidOverlayPrefs.Load(directory));
++            new AndroidOverlayPrefs(VirtualKeys: true).Save(directory);
++            Assert.True(AndroidOverlayPrefs.Load(directory).VirtualKeys);
++            Assert.False(File.Exists(Path.Combine(directory, AndroidOverlayPrefs.FileName + ".tmp")));
++        }
++        finally
++        {
++            if (Directory.Exists(directory)) Directory.Delete(directory, true);
++        }
++    }
++
++    [Theory]
++    [InlineData("not json")]
++    [InlineData("[]")]
++    [InlineData("{\"virtualKeys\":\"yes\",\"opacity\":9}")]
++    public void DamagedSettingsFallBackField(string json)
++    {
++        var prefs = AndroidOverlayPrefs.Parse(json);
++        Assert.False(prefs.VirtualKeys);
++        Assert.InRange(prefs.Opacity, 0, 2);
++    }
++
++    [Theory]
++    [InlineData("{\"virtualKeys\":true,\"layout\":[{\"kind\":\"key\",\"key\":\"Nope\",\"x\":0.5,\"y\":0.5,\"size\":0.1}]}")]
++    [InlineData("{\"virtualKeys\":true,\"layout\":[{\"kind\":\"key\",\"key\":\"Confirm\",\"x\":\"a\",\"y\":0.5,\"size\":0.1}]}")]
++    [InlineData("{\"virtualKeys\":true,\"layout\":[{\"kind\":3}]}")]
++    [InlineData("{\"virtualKeys\":true,\"layout\":[{\"kind\":\"wheel\",\"x\":0.5,\"y\":0.5,\"size\":0.1}]}")]
++    public void ADamagedLayoutFallsBackToTheDefaultPad(string json)
++    {
++        var prefs = AndroidOverlayPrefs.Parse(json);
++        Assert.True(prefs.VirtualKeys);
++        Assert.Null(prefs.Layout);
++    }
++
++    [Fact]
++    public void OutOfRangeValuesAreClampedAndTooManyItemsRejected()
++    {
++        var read = AndroidOverlayPrefs.Parse(
++            "{\"layout\":[{\"kind\":\"key\",\"key\":\"Confirm\",\"x\":7,\"y\":-1,\"size\":5}]}");
++        var item = Assert.Single(read.Layout!);
++        Assert.Equal((1.0, 0.0, AndroidPadLayout.MaximumKeySize), (item.X, item.Y, item.Size));
++        string many = string.Join(",", Enumerable.Repeat("{\"kind\":\"dpad\",\"x\":0.5,\"y\":0.5,\"size\":0.3}", 25));
++        Assert.Null(AndroidOverlayPrefs.Parse("{\"layout\":[" + many + "]}").Layout);
++    }
++
++    [Fact]
++    public void OversizedFilesAreIgnored()
++        => Assert.Equal(new AndroidOverlayPrefs(),
++            AndroidOverlayPrefs.Parse("{\"virtualKeys\":true,\"x\":\"" + new string('a', 70000) + "\"}"));
++}
++
++public sealed class AndroidPadEditorTests
++{
++    private static readonly AndroidPadItem[] Defaults = AndroidPadLayout.Default(1920, 1080);
++
++    [Fact]
++    public void AnUntouchedDefaultSavesAsNoLayout()
++    {
++        var editor = new AndroidPadEditor(null, Defaults);
++        Assert.False(editor.Changed);
++        Assert.Null(editor.Result);
++    }
++
++    [Fact]
++    public void MovingResizingAndRemappingChangeOnlyTheSelectedControl()
++    {
++        var editor = new AndroidPadEditor(null, Defaults);
++        int index = Array.FindIndex(Defaults, i => i.Key == AndroidPadKey.Confirm && i.Kind == AndroidPadItemKind.Key);
++        editor.Select(index);
++        editor.MoveTo(0.3, 0.4);
++        editor.Grow();
++        editor.Remap(AndroidPadKey.Enter);
++        var result = editor.Result!;
++        Assert.Equal(Defaults.Length, result.Count);
++        Assert.Equal((0.3, 0.4, AndroidPadKey.Enter), (result[index].X, result[index].Y, result[index].Key));
++        Assert.True(result[index].Size > Defaults[index].Size);
++        for (int i = 0; i < Defaults.Length; i++)
++            if (i != index) Assert.Equal(Defaults[i], result[i]);
++    }
++
++    [Fact]
++    public void SizesStayInRange()
++    {
++        var editor = new AndroidPadEditor(null, Defaults);
++        editor.Select(0); // the d-pad
++        for (int i = 0; i < 40; i++) editor.Grow();
++        Assert.Equal(AndroidPadLayout.MaximumDPadSize, editor.Items[0].Size);
++        for (int i = 0; i < 80; i++) editor.Shrink();
++        Assert.Equal(AndroidPadLayout.MinimumDPadSize, editor.Items[0].Size);
++        editor.Remap(AndroidPadKey.Confirm); // a d-pad has no key to remap
++        Assert.Equal(AndroidPadItemKind.DPad, editor.Items[0].Kind);
++    }
++
++    [Fact]
++    public void AddingAndRemovingRespectTheLimit()
++    {
++        var editor = new AndroidPadEditor([], Defaults);
++        Assert.Equal(-1, editor.Selected);
++        for (int i = 0; i < AndroidPadLayout.MaximumItems; i++) Assert.True(editor.Add(AndroidPadItemKind.Key, AndroidPadKey.Sub2));
++        Assert.False(editor.Add(AndroidPadItemKind.DPad));
++        editor.RemoveSelected();
++        Assert.Equal(AndroidPadLayout.MaximumItems - 1, editor.Items.Count);
++        Assert.Equal(editor.Items.Count - 1, editor.Selected);
++        Assert.True(editor.Add(AndroidPadItemKind.DPad));
++        Assert.Equal(AndroidPadItemKind.DPad, editor.Items[^1].Kind);
++    }
++
++    [Fact]
++    public void ResetGoesBackToTheDefaultAndSavesNoLayout()
++    {
++        var editor = new AndroidPadEditor([new(AndroidPadItemKind.Key, AndroidPadKey.Sub1, 0.1, 0.1, 0.1)], Defaults);
++        Assert.NotNull(editor.Result);
++        editor.ResetToDefault();
++        Assert.Equal(Defaults, editor.Items);
++        Assert.Null(editor.Result);
++        editor.Shrink();
++        Assert.NotNull(editor.Result);
++    }
++}

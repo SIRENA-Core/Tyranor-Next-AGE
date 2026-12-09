@@ -31,6 +31,26 @@
       {
         "file": "0005-tyn-localize-Android-runtime-UI-overlays-and-dialogs.patch",
         "sha256": "14d9b39157532ea459022f753d7e2eb974b9c08b813e454ae72cdd614cadc344"
+      },
+      {
+        "file": "0006-tyn-align-the-Android-runtime-with-the-shared-upstre.patch",
+        "sha256": "5232ff58a5f9fd6609bec956ee13d71f9c2b9b29fc84ff91039e649a9e41cabd"
+      },
+      {
+        "file": "0007-tyn-release-only-its-own-frontend-modal-hold-on-resu.patch",
+        "sha256": "7f40f3379194b3d978822dc7a4703e82e02aad0fc8548054acebd81a335ec81d"
+      },
+      {
+        "file": "0008-tyn-add-host-options-for-apps-that-embed-the-Android.patch",
+        "sha256": "06083a0ae574e66635bebafd8367d5937c5843ff8bab289994b78840931ddfc9"
+      },
+      {
+        "file": "0009-tyn-add-a-customizable-virtual-pad-and-per-game-touc.patch",
+        "sha256": "c740a2a03d697b26f6a6d082b720389055fc363c9ad4a523d828e885a31387af"
+      },
+      {
+        "file": "0010-tyn-read-Tyranor-Next-launch-options-through-the-run.patch",
+        "sha256": "f149afafbd6e0dc6ae8afdf88d0d1c8f8fe9f9512abf60c725e5ef952dc0c278"
       }
     ]
   },
