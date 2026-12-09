@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E5=8F=81=E6=9F=92?=
+ <70445143+yuukana1@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 19:49:30 -0800
+Subject: [PATCH] tyn: release only its own frontend modal hold on resume and
+ library close
+
+
+diff --git a/android/godot/AndroidLifecycle.cs b/android/godot/AndroidLifecycle.cs
+index 99aa0de92a39d86684f31efea6c1239939070034..db7066d61f3afcd98971be08c87482ee0d6a360d 100644
+--- a/android/godot/AndroidLifecycle.cs
++++ b/android/godot/AndroidLifecycle.cs
+@@ -51,7 +51,8 @@ public partial class AndroidMain
+             ServiceSilentInputClear();
+             _clock.Speed = _runningSpeed;
+             _waits?.ApplicationActivated(true);
+-            _waits?.SetFrontendModalHold(SafLibraryVisible || _dialog != null);
++            // The hold counts: release only the one the pause took. An open dialog or library keeps its own.
++            _waits?.SetFrontendModalHold(false);
+             GetTree().Paused = false;
+             PauseAudioPlayers(false);
+         }
+diff --git a/android/godot/AndroidMain.LibraryHooks.cs b/android/godot/AndroidMain.LibraryHooks.cs
+index fc05d87ea5669a65fd31f9ee970648acc03ccfba..ae35cd639fe014fe1b0b53a26d070b6bedd74de4 100644
+--- a/android/godot/AndroidMain.LibraryHooks.cs
++++ b/android/godot/AndroidMain.LibraryHooks.cs
+@@ -87,7 +87,8 @@ public partial class AndroidMain
+         if (!SafLibraryVisible) return;
+         _safImport?.DiscardValidatedArchive();
+         _safOverlay!.Hide();
+-        _waits?.SetFrontendModalHold(_paused || _dialog != null);
++        // Release the hold ShowSafLibrary took; the hold counts, so a pause or a dialog keeps its own.
++        _waits?.SetFrontendModalHold(false);
+         RefreshGuiTouch();
+     }
+ 

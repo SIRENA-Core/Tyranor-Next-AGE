@@ -1,0 +1,2661 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E5=8F=81=E6=9F=92?=
+ <70445143+yuukana1@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 19:49:20 -0800
+Subject: [PATCH] tyn: align the Android runtime with the shared upstream
+ standalone build
+
+
+diff --git a/android/README.md b/android/README.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..51b32df55a59ce20da0c9b5b0324f62ba8ac4ced
+--- /dev/null
++++ b/android/README.md
+@@ -0,0 +1,93 @@
++# OpenMaidEngine on Android
++
++Build a Debug APK from source on Windows and install it on an Android 7.0 (API 24) or later device with OpenGL ES 3. The APK holds no game data.
++
++## Tools
++
++Built and checked with these versions on Windows 11:
++
++| Tool | Version |
++| --- | --- |
++| PowerShell | 7.6.5 (7.4 or later) |
++| Python | 3.14.7 (3.11 or later) |
++| .NET SDK | 10.0.404 (`global.json`) |
++| Godot .NET | 4.7 stable, with its .NET export templates |
++| JDK | Temurin 17.0.20 |
++| Android SDK | Platform 36, Build Tools 36.1.0, Platform Tools |
++| Android NDK | r29 (29.0.14206865), Windows package for the export and Linux package for FFmpeg |
++| WSL | Ubuntu 24.04, with `curl`, `make`, `nasm`, `python3`, `tar`, `unzip` and `xz-utils` |
++
++Install the SDK packages with the Android command-line tools, in PowerShell:
++
++```powershell
++$env:JAVA_HOME = 'C:\path\to\jdk-17'
++$env:ANDROID_HOME = 'C:\path\to\android-sdk'
++sdkmanager "--sdk_root=$env:ANDROID_HOME" 'platform-tools' 'platforms;android-36' 'build-tools;36.1.0' 'ndk;29.0.14206865'
++```
++
++Open Godot once. Install the 4.7 .NET templates with **Editor > Manage Export Templates**, then set **Java SDK Path** and **Android SDK Path** under **Editor Settings > Export > Android** to the same two folders. Keep the debug keystore Godot creates: an update must be signed with the key of the installed APK.
++
++## FFmpeg
++
++Build both ABIs in WSL, from the repository root:
++
++```bash
++sudo apt install curl make nasm python3 tar unzip xz-utils
++OME_ANDROID_OUTPUT="$HOME/ome-android-native" bash android/native/ffmpeg/build-android.sh
++```
++
++The script downloads the pinned FFmpeg source and the Linux NDK, and checks their hashes. To use an NDK r29 you already have, set `ANDROID_NDK_ROOT`. It writes `android-x64/libome_movie_ffmpeg.so` and `android-arm64/libome_movie_ffmpeg.so`.
++
++Copy both folders to Windows. Use a folder outside the repository:
++
++```bash
++mkdir -p /mnt/c/ome-android-native
++cp -r ~/ome-android-native/android-* /mnt/c/ome-android-native/
++```
++
++## Debug APK
++
++With `JAVA_HOME` and `ANDROID_HOME` still set, and `dotnet` and `git` on `PATH`:
++
++```powershell
++$env:OME_GODOT_CONSOLE = 'C:\path\to\Godot_v4.7-stable_mono_win64_console.exe'
++./tools/android/Export-Android.ps1 -Arch universal -NativeLibsDir C:\ome-android-native -Output C:\ome-android\OME-debug.apk
++```
++
++`-Arch` also takes `x86_64` (most emulators) or `arm64-v8a` (most phones); it defaults to `x86_64`. The script takes the first `python`, `python3` or `py -3` of version 3.11 or later; choose another with `-Python` or `OME_PYTHON`.
++
++The export runs in a copy under `TEMP` and checks the signature, 16 KiB alignment, plugin and native libraries of the APK. The first one downloads Gradle, Android and NuGet packages.
++
++## Install
++
++```powershell
++adb devices
++adb -s <serial> install -r C:\ome-android\OME-debug.apk
++```
++
++If Android reports `INSTALL_FAILED_UPDATE_INCOMPATIBLE`, the installed copy has another debug key. Export the saves from its game library before uninstalling it, because uninstalling deletes its games and saves.
++
++## Add a game
++
++Use a complete, legally obtained installation: the folder that holds `SYS4INI.BIN`, with its archives and append files.
++
++- In the app: open the game library, choose **Import game folder**, and pick that folder. The app copies it, so the device needs room for a second copy.
++- With `adb`: copy the folder into the app's storage, then choose **Retry scan** or **Rescan**. Start the app once first, so that Android creates the storage.
++
++```powershell
++adb -s <serial> push 'C:\Games\MyGame' /sdcard/Android/data/org.openmaid.engine/files/games/
++```
++
++The game library can export saves to a ZIP and restore them.
++
++## Interface language
++
++The app's own interface follows the device's language at first: Simplified Chinese on a Chinese device, otherwise English. Change it in the game menu or on the startup error page; the choice is kept. It does not change the game's text. The game library sets each game's text encoding; **Auto** reads the game's own Shift-JIS, or GBK when a translation has put it in the scripts.
++
++## Tests
++
++```powershell
++dotnet test android/tests/Ome.Android.Tests.csproj
++```
++
++See [the SAF plugin's notes](plugins/ome-saf/INTEGRATION.md) for how imports and save restores work.
+diff --git a/android/godot/AndroidDialogs.cs b/android/godot/AndroidDialogs.cs
+index 28f3896b4607cdc298fad596154867c52a90e197..0335155bc7b359689ccb23e8bfd75efab14e70ca 100644
+--- a/android/godot/AndroidDialogs.cs
++++ b/android/godot/AndroidDialogs.cs
+@@ -4,6 +4,7 @@ using Ome.Engine.Modding;
+ using Ome.Engine.Natives;
+ using System.Collections.Concurrent;
+ using NativeTextEntry = Ome.Engine.Natives.TextEntry;
++using static Ome.Android.Hosting.AndroidUiText;
+ 
+ public partial class AndroidMain : IShellDialogs
+ {
+@@ -19,28 +20,38 @@ public partial class AndroidMain : IShellDialogs
+         ClearInputSilently();
+         _waits?.SetFrontendModalHold(true);
+         _exitHold = true;
+-        var choices = new List<(string Label, Action Answer)> { ("退出游戏", () => Finish(0)) };
+-        if (_vm != null) choices.Add(("返回标题", () => _vm?.RequestRootReload()));
+-        choices.Add(("取消", () => { }));
+-        ShowDialog("游戏菜单", "确定要退出游戏吗？", choices, cancel: () => { });
++        var choices = new List<(string Label, Action Answer)>
++        {
++            (_vm != null ? T("Resume", "继续游戏") : T("Cancel", "取消"), () => { }),
++        };
++        if (_vm != null) choices.Add((T("Return to title", "返回标题"), () => _vm?.RequestRootReload()));
++        if (_safLibrary != null && _scan == null) choices.Add((T("Game library", "游戏库"), ShowSafLibrary));
++        choices.Add((AlternateUiLanguage, SwitchUiLanguage));
++        choices.Add((T("Quit", "退出"), () => Finish(0)));
++        ShowDialog(T("Game menu", "游戏菜单"),
++                   _vm != null ? T("Returning to the title or quitting loses progress since the last save.",
++                                   "返回标题或退出后，上次存档之后的进度会丢失。") : "",
++                   choices, cancel: () => { }, menu: true);
+     }
+ 
+     void IShellDialogs.ShowDiagnostic(DiagnosticBox box)
+         => _dialogRequests.Enqueue((box, () => ShowDialog(box.Message.Caption, box.Message.Text,
+-                                                           [("确定", box.Close)], box.Close)));
++                                                           [(T("OK", "确定"), box.Close)], box.Close)));
+ 
+     void IShellDialogs.ShowScriptError(ScriptErrorBox box)
+         => _dialogRequests.Enqueue((box, () =>
+         {
+             void Abort() => box.Answer(ScriptErrorChoice.Abort);
+             ShowDialog(box.Message.Caption, box.Message.Text,
+-                       [("中止", Abort), ("重试", () => box.Answer(ScriptErrorChoice.Retry)),
+-                        ("忽略", () => box.Answer(ScriptErrorChoice.Ignore))], Abort);
++                       [(T("Abort", "中止"), Abort), (T("Retry", "重试"), () => box.Answer(ScriptErrorChoice.Retry)),
++                        (T("Ignore", "忽略"), () => box.Answer(ScriptErrorChoice.Ignore))], Abort);
+         }));
+ 
+     void IShellDialogs.ShowSaveNeeds(SaveNeedsBox box)
+-        => _dialogRequests.Enqueue((box, () => ShowDialog("存档需要启用 Mod", MissingSaveMod.Describe(box.Mods),
+-            [("仍然读取", () => box.Answer(true)), ("取消", () => box.Answer(false))], () => box.Answer(false))));
++        => _dialogRequests.Enqueue((box, () => ShowDialog(T("Save needs mods", "存档需要 Mod"),
++            MissingSaveMod.Describe(box.Mods),
++            [(T("Load", "仍然读取"), () => box.Answer(true)), (T("Cancel", "取消"), () => box.Answer(false))],
++            () => box.Answer(false))));
+ 
+     void IShellDialogs.ShowTextEntry(NativeTextEntry entry)
+         => _dialogRequests.Enqueue((entry, () =>
+@@ -50,10 +61,8 @@ public partial class AndroidMain : IShellDialogs
+                 Text = entry.Request.InitialText,
+                 MaxLength = entry.Request.MaxCharacters ?? 0,
+             };
+-            edit.AddThemeFontOverride("font", UiFont());
+-            edit.AddThemeFontSizeOverride("font_size", InterfacePixels(20));
+             void Cancel() => entry.Answer(false, entry.Request.CurrentText);
+-            ShowDialog("请输入名称", "", [("确定", () => entry.Answer(true, edit.Text)), ("取消", Cancel)],
++            ShowDialog(T("Enter a name", "输入名称"), "", [(T("OK", "确定"), () => entry.Answer(true, edit.Text)), (T("Cancel", "取消"), Cancel)],
+                        Cancel, edit);
+             edit.GrabFocus();
+         }));
+@@ -71,7 +80,7 @@ public partial class AndroidMain : IShellDialogs
+     }
+ 
+     private void ShowDialog(string title, string message, IReadOnlyList<(string Label, Action Answer)> choices,
+-                            Action cancel, Control? edit = null)
++                            Action cancel, Control? edit = null, bool menu = false)
+     {
+         var backdrop = new ColorRect { Color = new Color(0, 0, 0, 0.55f), ZIndex = 50 };
+         _dialog = backdrop;
+@@ -82,11 +91,12 @@ public partial class AndroidMain : IShellDialogs
+         center.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+         var panel = new PanelContainer();
+         center.AddChild(panel);
+-        var layout = new VBoxContainer { CustomMinimumSize = new Vector2(InterfacePixels(400), 0) };
++        var layout = new VBoxContainer { CustomMinimumSize = new Vector2(InterfacePixels(menu ? 340 : 420), 0) };
+         layout.AddThemeConstantOverride("separation", InterfacePixels(12));
+         panel.AddChild(layout);
+-        AddLabel(layout, title, 24);
+-        if (message.Length != 0)
++        AddPageText(layout, title, AndroidUiStyle.Heading);
++        if (menu && message.Length != 0) AddPageText(layout, message, AndroidUiStyle.Dim);
++        else if (message.Length != 0)
+         {
+             var scroll = new ScrollContainer
+             {
+@@ -94,36 +104,24 @@ public partial class AndroidMain : IShellDialogs
+                 HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled,
+             };
+             layout.AddChild(scroll);
+-            AddLabel(scroll, message, 18);
++            AddPageText(scroll, message);
+         }
+         if (edit != null) layout.AddChild(edit);
+-        var row = new HBoxContainer { Alignment = BoxContainer.AlignmentMode.Center };
+-        layout.AddChild(row);
+-        foreach (var (label, answer) in choices)
++        BoxContainer buttons = menu ? new VBoxContainer()
++            : new HBoxContainer { Alignment = BoxContainer.AlignmentMode.End };
++        layout.AddChild(buttons);
++        for (int i = 0; i < choices.Count; i++)
+         {
+-            var button = new Button { Text = label, CustomMinimumSize = new Vector2(0, InterfacePixels(50)) };
+-            button.AddThemeFontOverride("font", UiFont());
+-            button.AddThemeFontSizeOverride("font_size", InterfacePixels(18));
+-            row.AddChild(button);
+-            button.Pressed += () => { CloseDialog(); answer(); };
++            var (label, answer) = choices[i];
++            AddPageButton(buttons, label, () => { CloseDialog(); answer(); },
++                          i == 0 ? AndroidUiStyle.Primary : menu && i == choices.Count - 1 ? AndroidUiStyle.Danger : "");
+         }
++        backdrop.Modulate = Colors.Transparent;
++        backdrop.CreateTween().TweenProperty(backdrop, "modulate", Colors.White, 0.12);
+         _cancelDialog = () => { CloseDialog(); cancel(); };
+         RefreshGuiTouch();
+     }
+ 
+-    private void AddLabel(Control parent, string text, int fontSize)
+-    {
+-        var label = new Label
+-        {
+-            Text = text,
+-            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+-            AutowrapMode = TextServer.AutowrapMode.WordSmart,
+-        };
+-        label.AddThemeFontOverride("font", UiFont());
+-        label.AddThemeFontSizeOverride("font_size", InterfacePixels(fontSize));
+-        parent.AddChild(label);
+-    }
+-
+     private void CloseDialog()
+     {
+         _dialog?.Hide();
+diff --git a/android/godot/AndroidGameSession.cs b/android/godot/AndroidGameSession.cs
+index d13506b7961cf1f8787b0f2b495d9dab19ff25cc..5165f28aa8e00274f2ab202c89e4300af7fa854f 100644
+--- a/android/godot/AndroidGameSession.cs
++++ b/android/godot/AndroidGameSession.cs
+@@ -15,6 +15,7 @@ using Ome.Mods.Launch;
+ using Ome.Scripting.Lua;
+ using Audio = Ome.Engine.Natives.Audio;
+ using Script = Ome.Engine.Model.Script;
++using static Ome.Android.Hosting.AndroidUiText;
+ 
+ public partial class AndroidMain
+ {
+@@ -59,7 +60,7 @@ public partial class AndroidMain
+         _luaRuntime = LuaModRuntime.Lazy();
+         if (!LinkMods(args, userDirectory, selected, persistence, run, install.CatalogPath,
+                       catalog, assetStore, _luaRuntime, out _modLayer, out _))
+-            throw new InvalidDataException($"Mod linking failed. See {persistence.DiagnosticsDirectory}.");
++            throw new InvalidDataException(T($"Mod linking failed. See {persistence.DiagnosticsDirectory}.", $"Mod 链接失败，详见 {persistence.DiagnosticsDirectory}。"));
+         Sys4AssetCatalog baseCatalog = catalog;
+         IAssetStore baseStore = assetStore;
+         LanguageAssetStore? languageAssets = null;
+@@ -90,7 +91,7 @@ public partial class AndroidMain
+         DebugSceneLaunchPolicy? hosted = !sceneName.Equals(bootName, StringComparison.OrdinalIgnoreCase)
+             ? selected.Profile.DebugSceneLaunch : null;
+         if (hosted != null && sceneName.Equals(hosted.CoordinatorScript, StringComparison.OrdinalIgnoreCase))
+-            throw new ArgumentException($"The game uses {sceneName} as its scene coordinator.");
++            throw new ArgumentException(T($"The game uses {sceneName} as its scene coordinator.", $"{sceneName} 是游戏的场景调度脚本。"));
+         Script script = scripts.RequireByName(hosted?.RootScript ?? sceneName);
+         _locator = new PageLocatorState(Path.GetFileNameWithoutExtension(sceneName), null);
+ 
+@@ -201,9 +202,9 @@ public partial class AndroidMain
+         _loggedPages = 0;
+         if (!persistence.WritesEnabled)
+         {
+-            string reason = persistence.ReadOnlyReason ?? "当前游戏配置禁用了存档写入。";
++            string reason = persistence.ReadOnlyReason ?? T("The active game profile disables save writes.", "当前游戏配置禁用了存档写入。");
+             GD.PushWarning($"[android-save] Read-only: {reason}");
+-            ShowDialog("存档目录为只读状态", reason, [("确定", () => { })], () => { });
++            ShowDialog(T("Save storage is read-only", "存档目录为只读"), reason, [(T("OK", "确定"), () => { })], () => { });
+         }
+         _engineThread = new Thread(() =>
+         {
+@@ -264,7 +265,7 @@ public partial class AndroidMain
+         {
+             if (_vmFailure != null) StartupFailed(_vmFailure);
+             else if (_vm?.HaltReason is "exit-request" or "exit") Finish(0);
+-            else StartupFailed(new InvalidOperationException($"游戏已停止运行：{_vm?.HaltReason}"));
++            else StartupFailed(new InvalidOperationException(T($"The game stopped: {_vm?.HaltReason}", $"游戏已停止：{_vm?.HaltReason}")));
+             return;
+         }
+ 
+diff --git a/android/godot/AndroidLibraryOverlay.cs b/android/godot/AndroidLibraryOverlay.cs
+index 2ab0b6f867c6408d92b6e0c6da49a4f15acd1fe7..a6640f3507180dfe5f7d2250770873096df997a3 100644
+--- a/android/godot/AndroidLibraryOverlay.cs
++++ b/android/godot/AndroidLibraryOverlay.cs
+@@ -1,11 +1,16 @@
+ using Godot;
+ using Ome.Android.Hosting;
++using static Ome.Android.Hosting.AndroidUiText;
+ 
+ public partial class AndroidLibraryOverlay : PanelContainer
+ {
+     private AndroidGameLibrary _library = null!;
+     private AndroidSafImport _saf = null!;
+-    private ItemList _games = null!;
++    private VBoxContainer _games = null!;
++    private Label _title = null!;
++    private Label _folder = null!;
++    private Label _savesOf = null!;
++    private AndroidLibraryGame? _selected;
+     private Label _status = null!;
+     private ProgressBar _progress = null!;
+     private Button _open = null!;
+@@ -17,7 +22,7 @@ public partial class AndroidLibraryOverlay : PanelContainer
+     private Button _restore = null!;
+     private Button _cancel = null!;
+     private Button _close = null!;
+-    private Button _textMode = null!;
++    private readonly Dictionary<AndroidTextEncoding, Button> _encodings = [];
+     private IReadOnlyList<AndroidLibraryGame> _entries = [];
+     private Task<AndroidLibrarySnapshot>? _scan;
+     private string? _targetToRemove;
+@@ -27,7 +32,7 @@ public partial class AndroidLibraryOverlay : PanelContainer
+     private Func<(string Directory, string GameId)>? _takeSaveCheckpoint;
+     private Action<string, string>? _restoreArchive;
+     private Label _storage = null!;
+-    private int _buttonHeight;
++    private Func<int, int> _px = null!;
+ 
+     public event Action? CloseRequested;
+     public event Action<AndroidLibraryGame>? OpenRequested;
+@@ -40,52 +45,112 @@ public partial class AndroidLibraryOverlay : PanelContainer
+         UpdateControls();
+     }
+ 
+-    public void Initialize(AndroidGameLibrary library, AndroidSafImport saf, int fontSize, int buttonHeight)
++    public void Initialize(AndroidGameLibrary library, AndroidSafImport saf, Func<int, int> px)
+     {
+-        (_library, _saf) = (library, saf);
+-        _buttonHeight = buttonHeight;
++        (_library, _saf, _px) = (library, saf, px);
+         ProcessMode = ProcessModeEnum.Always;
++        AddThemeStyleboxOverride("panel",
++            AndroidUiStyle.Box(AndroidUiStyle.Background, Colors.Transparent, 0, 0, px(24), px(16)));
+         var layout = new VBoxContainer();
+-        var style = new StyleBoxFlat
++        AddChild(layout);
++        layout.AddThemeConstantOverride("separation", px(12));
++
++        var header = new HBoxContainer();
++        layout.AddChild(header);
++        var titles = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
++        header.AddChild(titles);
++        titles.AddThemeConstantOverride("separation", 0);
++        titles.AddChild(new Label { Text = T("Game library", "游戏库"), ThemeTypeVariation = AndroidUiStyle.Heading });
++        _storage = new Label { ThemeTypeVariation = AndroidUiStyle.Dim };
++        titles.AddChild(_storage);
++        _import = AddButton(header, T("Import game folder", "导入游戏目录"), ImportGame);
++        _rescan = AddButton(header, T("Rescan", "重扫"), Rescan);
++        _close = AddButton(header, T("Close", "关闭"), () => CloseRequested?.Invoke());
++
++        var body = new HBoxContainer { SizeFlagsVertical = SizeFlags.ExpandFill };
++        layout.AddChild(body);
++        body.AddThemeConstantOverride("separation", px(16));
++        var scroll = new ScrollContainer
+         {
+-            BgColor = new Color("#151d29"),
+-            ContentMarginLeft = fontSize, ContentMarginRight = fontSize,
+-            ContentMarginTop = fontSize / 2, ContentMarginBottom = fontSize / 2,
++            SizeFlagsHorizontal = SizeFlags.ExpandFill,
++            HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled,
+         };
+-        AddThemeStyleboxOverride("panel", style);
+-        Theme = new Theme { DefaultFont = AndroidMain.UiFont(), DefaultFontSize = fontSize };
+-        Theme.SetConstant("h_separation", "HFlowContainer", fontSize / 2);
+-        Theme.SetConstant("v_separation", "HFlowContainer", fontSize / 3);
+-        AddChild(layout);
+-        layout.AddThemeConstantOverride("separation", fontSize / 3);
+-        layout.AddChild(new Label { Text = "游戏库" });
+-        _storage = new Label();
+-        layout.AddChild(_storage);
+-        _games = new ItemList { SizeFlagsVertical = SizeFlags.ExpandFill };
+-        _games.ItemSelected += _ => { _targetToRemove = null; UpdateControls(); };
+-        layout.AddChild(_games);
+-        var gameActions = new HFlowContainer();
+-        layout.AddChild(gameActions);
+-        _open = AddButton(gameActions, "启动所选游戏", OpenSelection);
+-        _import = AddButton(gameActions, "导入游戏目录", ImportGame);
+-        _rescan = AddButton(gameActions, "重扫", Rescan);
+-        _remove = AddButton(gameActions, "移除安装", RemoveSelection);
+-        _textMode = AddButton(gameActions, "汉化解码：自动", ToggleTextMode);
+-        var fileActions = new HFlowContainer();
+-        layout.AddChild(fileActions);
+-        _export = AddButton(fileActions, "导出存档", Export);
+-        _pickArchive = AddButton(fileActions, "导入存档 ZIP", () =>
++        body.AddChild(scroll);
++        _games = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
++        scroll.AddChild(_games);
++
++        var pane = new PanelContainer
++        {
++            ThemeTypeVariation = AndroidUiStyle.Pane,
++            CustomMinimumSize = new Vector2(px(330), 0),
++        };
++        body.AddChild(pane);
++        var paneScroll = new ScrollContainer { HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled };
++        pane.AddChild(paneScroll);
++        var actions = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
++        paneScroll.AddChild(actions);
++        _title = new Label { AutowrapMode = TextServer.AutowrapMode.WordSmart };
++        _title.AddThemeFontSizeOverride("font_size", px(20));
++        actions.AddChild(_title);
++        _folder = new Label
++        {
++            ThemeTypeVariation = AndroidUiStyle.Dim,
++            AutowrapMode = TextServer.AutowrapMode.Arbitrary,
++        };
++        actions.AddChild(_folder);
++        _open = AddButton(actions, T("Start selected game", "启动所选游戏"), OpenSelection, AndroidUiStyle.Primary);
++        actions.AddChild(new Label
++        {
++            Text = T("Text encoding", "文本编码"),
++            ThemeTypeVariation = AndroidUiStyle.Dim,
++        });
++        var encodings = new HBoxContainer();
++        actions.AddChild(encodings);
++        encodings.AddThemeConstantOverride("separation", px(6));
++        var encodingGroup = new ButtonGroup();
++        foreach (var (encoding, name) in new[]
++        {
++            (AndroidTextEncoding.Auto, T("Auto", "自动")),
++            (AndroidTextEncoding.ShiftJis, "Shift-JIS"),
++            (AndroidTextEncoding.Gbk, "GBK"),
++        })
++        {
++            Button button = AddButton(encodings, name, () => UseEncoding(encoding), AndroidUiStyle.Segment);
++            button.ToggleMode = true;
++            button.ButtonGroup = encodingGroup;
++            button.SizeFlagsHorizontal = SizeFlags.ExpandFill;
++            _encodings.Add(encoding, button);
++        }
++        _remove = AddButton(actions, "", RemoveSelection, AndroidUiStyle.Danger);
++        _savesOf = new Label
++        {
++            ThemeTypeVariation = AndroidUiStyle.Dim,
++            AutowrapMode = TextServer.AutowrapMode.WordSmart,
++        };
++        actions.AddChild(_savesOf);
++        _export = AddButton(actions, T("Export saves", "导出存档"), Export);
++        _pickArchive = AddButton(actions, T("Import save ZIP", "导入存档 ZIP"), () =>
+         {
+             _diagnostic = "";
+             _saf.ImportArchive();
+         });
+-        _restore = AddButton(fileActions, "确认恢复", Restore);
+-        _cancel = AddButton(fileActions, "取消操作", _saf.Cancel);
+-        _close = AddButton(fileActions, "关闭", () => CloseRequested?.Invoke());
+-        _status = new Label { AutowrapMode = TextServer.AutowrapMode.WordSmart };
+-        layout.AddChild(_status);
+-        _progress = new ProgressBar { ShowPercentage = true };
+-        layout.AddChild(_progress);
++        _restore = AddButton(actions, T("Confirm restore", "确认恢复"), Restore, AndroidUiStyle.Primary);
++
++        var footer = new HBoxContainer { CustomMinimumSize = new Vector2(0, px(44)) };
++        layout.AddChild(footer);
++        _status = new Label
++        {
++            SizeFlagsHorizontal = SizeFlags.ExpandFill,
++            AutowrapMode = TextServer.AutowrapMode.WordSmart,
++        };
++        footer.AddChild(_status);
++        _progress = new ProgressBar
++        {
++            CustomMinimumSize = new Vector2(px(240), px(22)),
++            SizeFlagsVertical = SizeFlags.ShrinkCenter,
++        };
++        footer.AddChild(_progress);
++        _cancel = AddButton(footer, T("Cancel operation", "取消操作"), _saf.Cancel);
+         _saf.Changed += UpdateControls;
+         UpdateControls();
+     }
+@@ -96,7 +161,8 @@ public partial class AndroidLibraryOverlay : PanelContainer
+         _targetToRemove = null;
+         _diagnostic = "";
+         long free = _saf.AvailableStorageBytes;
+-        _storage.Text = free < 0 ? "无法读取可用空间" : $"可用空间 {free / (1024.0 * 1024 * 1024):N1} GiB";
++        _storage.Text = free < 0 ? T("Free space unknown", "无法读取可用空间")
++            : T($"{free / (1024.0 * 1024 * 1024):N1} GiB free", $"可用空间 {free / (1024.0 * 1024 * 1024):N1} GiB");
+         _scan = Task.Run(() => _library.Rescan());
+         UpdateControls();
+     }
+@@ -110,27 +176,7 @@ public partial class AndroidLibraryOverlay : PanelContainer
+         {
+             AndroidLibrarySnapshot snapshot = task.GetAwaiter().GetResult();
+             _entries = snapshot.Games;
+-            _games.Clear();
+-            foreach (var game in _entries)
+-            {
+-                bool current = _runningRoot == null ? snapshot.Active?.Id == game.Id : _runningRoot == game.Root;
+-                string selected = current ? " • 当前" : "";
+-                // Name the folder when several installs hold one game (an original and a translated copy, say).
+-                string folder = _entries.Count(other => other.Id == game.Id) > 1
+-                    ? $" • {Path.GetFileName(game.Root)}" : "";
+-                string location = game.Managed ? "" : " • 已发现";
+-                int index = _games.AddItem($"{game.Title} ({game.Id}){selected}{location}{folder}");
+-                if (selected.Length != 0) _games.Select(index);
+-            }
+-            // Unsupported installs follow the games, so their indexes never name a game.
+-            foreach (var game in snapshot.Unsupported)
+-            {
+-                int index = _games.AddItem($"{game.Title} ({game.CatalogRevision}) • 引擎未登记 • "
+-                                           + Path.GetFileName(game.Root));
+-                _games.SetItemDisabled(index, true);
+-                _games.SetItemTooltip(index, game.Reason);
+-                GD.Print($"[android-saf] {game.Root}: {game.Reason}");
+-            }
++            ShowGames(snapshot);
+             _diagnostic = snapshot.Unsupported.Count > 0 ? snapshot.Unsupported[0].Reason
+                 : snapshot.Warnings.Count > 0 ? snapshot.Warnings[0] : "";
+             GD.Print($"[android-saf] Library scan found {_entries.Count} game(s). {_storage.Text}");
+@@ -139,6 +185,86 @@ public partial class AndroidLibraryOverlay : PanelContainer
+         UpdateControls();
+     }
+ 
++    private void ShowGames(AndroidLibrarySnapshot snapshot)
++    {
++        foreach (Node child in _games.GetChildren())
++        {
++            _games.RemoveChild(child);
++            child.QueueFree();
++        }
++        bool IsCurrent(AndroidLibraryGame game) =>
++            _runningRoot == null ? snapshot.Active == game : _runningRoot == game.Root;
++        _selected = _entries.FirstOrDefault(game => game == _selected) ?? _entries.FirstOrDefault(IsCurrent);
++        var group = new ButtonGroup();
++        foreach (var game in _entries)
++        {
++            string place = game.Managed ? T("Installed", "已安装") : T("Found", "已发现");
++            string folder = Path.GetFileName(game.Root);
++            string detail = folder.Equals(game.Id, StringComparison.OrdinalIgnoreCase)
++                ? $"{game.Id} • {place}" : $"{game.Id} • {place} • {folder}";
++            Button card = AddCard(game.Title, detail, IsCurrent(game) ? T("Current", "当前") : "");
++            card.ToggleMode = true;
++            card.ButtonGroup = group;
++            card.SetPressedNoSignal(game == _selected);
++            card.Pressed += () =>
++            {
++                _selected = game;
++                _targetToRemove = null;
++                UpdateControls();
++            };
++        }
++        foreach (var game in snapshot.Unsupported)
++        {
++            Button card = AddCard(game.Title, $"{game.CatalogRevision} • {Path.GetFileName(game.Root)}",
++                                  T("Not registered", "引擎未登记"));
++            card.Disabled = true;
++            card.Modulate = new Color(1, 1, 1, 0.55f);
++            GD.Print($"[android-saf] {game.Root}: {game.Reason}");
++        }
++        if (_games.GetChildCount() != 0) return;
++        _games.AddChild(new Label
++        {
++            Text = T("No games yet. Choose “Import game folder” and pick the folder that holds SYS4INI.BIN.",
++                     "还没有游戏。请点“导入游戏目录”，选择含 SYS4INI.BIN 的目录。"),
++            ThemeTypeVariation = AndroidUiStyle.Dim,
++            AutowrapMode = TextServer.AutowrapMode.WordSmart,
++        });
++    }
++
++    private Button AddCard(string title, string detail, string badge)
++    {
++        var card = new Button
++        {
++            ThemeTypeVariation = AndroidUiStyle.Card,
++            CustomMinimumSize = new Vector2(0, _px(72)),
++            MouseFilter = MouseFilterEnum.Pass,
++        };
++        _games.AddChild(card);
++        var row = new HBoxContainer { MouseFilter = MouseFilterEnum.Ignore };
++        card.AddChild(row);
++        row.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
++        row.OffsetLeft = _px(18);
++        row.OffsetRight = -_px(18);
++        var lines = new VBoxContainer
++        {
++            MouseFilter = MouseFilterEnum.Ignore,
++            SizeFlagsHorizontal = SizeFlags.ExpandFill,
++            Alignment = BoxContainer.AlignmentMode.Center,
++        };
++        row.AddChild(lines);
++        lines.AddThemeConstantOverride("separation", 0);
++        lines.AddChild(new Label { Text = title, ClipText = true });
++        lines.AddChild(new Label { Text = detail, ThemeTypeVariation = AndroidUiStyle.Dim, ClipText = true });
++        if (badge.Length != 0)
++            row.AddChild(new Label
++            {
++                Text = badge,
++                ThemeTypeVariation = AndroidUiStyle.Badge,
++                SizeFlagsVertical = SizeFlags.ShrinkCenter,
++            });
++        return card;
++    }
++
+     public override void _ExitTree()
+     {
+         if (_saf != null) _saf.Changed -= UpdateControls;
+@@ -178,7 +304,7 @@ public partial class AndroidLibraryOverlay : PanelContainer
+         try
+         {
+             if (_runningRoot == game.Root)
+-                throw new InvalidOperationException("请先退出该游戏再移除安装。");
++                throw new InvalidOperationException(T("Exit the game before removing it.", "请先退出该游戏再移除安装。"));
+             string? warning = _library.Remove(game.Id);
+             Rescan();
+             if (warning != null) _diagnostic = warning;
+@@ -188,13 +314,14 @@ public partial class AndroidLibraryOverlay : PanelContainer
+         UpdateControls();
+     }
+ 
+-    private void ToggleTextMode()
++    private void UseEncoding(AndroidTextEncoding encoding)
+     {
+-        if (SelectedGame() is not { } game) return;
++        if (SelectedGame() is not { } game || _library.TextEncoding(game.Id) == encoding) return;
+         try
+         {
+-            _library.SetOriginalText(game.Id, !_library.UsesOriginalText(game.Id));
+-            _diagnostic = "文字显示设置在下次启动该游戏时生效。";
++            _library.SetTextEncoding(game.Id, encoding);
++            _diagnostic = T("The text encoding takes effect the next time the game starts.",
++                            "文本编码在下次启动该游戏时生效。");
+         }
+         catch (Exception error) { _diagnostic = error.Message; }
+         UpdateControls();
+@@ -231,11 +358,7 @@ public partial class AndroidLibraryOverlay : PanelContainer
+         }
+     }
+ 
+-    private AndroidLibraryGame? SelectedGame()
+-    {
+-        int[] indexes = _games.GetSelectedItems();
+-        return indexes.Length == 1 && indexes[0] < _entries.Count ? _entries[indexes[0]] : null;
+-    }
++    private AndroidLibraryGame? SelectedGame() => _selected;
+ 
+     private void UpdateControls()
+     {
+@@ -243,16 +366,26 @@ public partial class AndroidLibraryOverlay : PanelContainer
+         bool busy = _saf.IsBusy || scanning;
+         AndroidSafStatus status = _saf.Status;
+         AndroidLibraryGame? game = SelectedGame();
++        _title.Text = game?.Title ?? T("No game selected", "未选择游戏");
++        _folder.Text = game?.Root ?? "";
+         _open.Disabled = busy || game == null;
+-        _textMode.Disabled = busy || game == null;
+-        _textMode.Text = game != null && _library.UsesOriginalText(game.Id) ? "汉化解码：关闭" : "汉化解码：自动";
+-        _remove.Disabled = busy || game is not { Managed: true };
+-        _remove.Text = _targetToRemove == null ? "移除安装" : "确认移除";
++        AndroidTextEncoding chosen = game == null ? AndroidTextEncoding.Auto : _library.TextEncoding(game.Id);
++        foreach (var (encoding, button) in _encodings)
++        {
++            button.Disabled = busy || game == null;
++            button.SetPressedNoSignal(encoding == chosen);
++        }
++        _remove.Visible = game is { Managed: true };
++        _remove.Disabled = busy;
++        _remove.Text = _targetToRemove == null ? T("Remove install", "移除安装") : T("Confirm removal", "确认移除");
+         _rescan.Disabled = _import.Disabled = busy;
+         _export.Disabled = busy || _takeSaveCheckpoint == null;
+         _pickArchive.Disabled = busy || _runningGame == null;
+         _restore.Disabled = busy;
+         _restore.Visible = _saf.ValidatedArchive is { } archive && archive.GameId == _runningGame;
++        _savesOf.Text = _runningGame == null ? T("Start a game to manage its saves.", "启动游戏后可管理存档。")
++            : T($"Saves of the running game ({_runningGame})", $"当前运行游戏的存档（{_runningGame}）");
++        _cancel.Visible = _saf.IsBusy;
+         _cancel.Disabled = !_saf.IsBusy || status.State == AndroidSafState.Cancelling;
+         _close.Disabled = _saf.IsBusy;
+         _progress.Visible = status.State == AndroidSafState.Copying && status.TotalBytes > 0;
+@@ -260,13 +393,20 @@ public partial class AndroidLibraryOverlay : PanelContainer
+         string bytes = status.State == AndroidSafState.Copying && status.Bytes >= 0
+             ? $"  {status.Bytes / (1024.0 * 1024):N1} MiB" : "";
+         string message = _saf.ValidatedArchive is { } backup && backup.GameId != _runningGame
+-            ? $"此备份属于 {backup.GameId}。请在对应游戏中恢复。" : status.Message + bytes;
+-        _status.Text = scanning ? "正在扫描游戏目录。" : string.IsNullOrEmpty(_diagnostic) ? message : _diagnostic;
++            ? T($"This backup is for {backup.GameId}. Restore it from that game.", $"此备份属于 {backup.GameId}。请在对应游戏中恢复。") : status.Message + bytes;
++        _status.Text = scanning ? T("Scanning game folders.", "正在扫描游戏目录。") : string.IsNullOrEmpty(_diagnostic) ? message : _diagnostic;
+     }
+ 
+-    private Button AddButton(Container parent, string text, Action action)
++    private Button AddButton(Container parent, string text, Action action, string variation = "")
+     {
+-        var button = new Button { Text = text, CustomMinimumSize = new Vector2(_buttonHeight, _buttonHeight) };
++        var button = new Button
++        {
++            Text = text,
++            ThemeTypeVariation = variation,
++            CustomMinimumSize = new Vector2(0, _px(44)),
++            SizeFlagsVertical = SizeFlags.ShrinkCenter,
++            MouseFilter = MouseFilterEnum.Pass,
++        };
+         button.Pressed += action;
+         parent.AddChild(button);
+         return button;
+diff --git a/android/godot/AndroidMain.Language.cs b/android/godot/AndroidMain.Language.cs
+index 406f1f04eeb7f914c3238af2093342ab2fd0aae8..13bee3b751f9c9406d571c2c2449d8c27fa44bcf 100644
+--- a/android/godot/AndroidMain.Language.cs
++++ b/android/godot/AndroidMain.Language.cs
+@@ -53,9 +53,14 @@ public partial class AndroidMain
+         }
+ 
+         string? translated = null;
+-        bool chinese = config.ChineseText == AndroidLaunchConfig.ChineseOn;
+-        if (!chinese && config.ChineseText != AndroidLaunchConfig.ChineseOff
+-            && _safLibrary?.UsesOriginalText(gameId) != true)
++        AndroidTextEncoding encoding = config.ChineseText switch
++        {
++            AndroidLaunchConfig.ChineseOn => AndroidTextEncoding.Gbk,
++            AndroidLaunchConfig.ChineseOff => AndroidTextEncoding.ShiftJis,
++            _ => _safLibrary?.TextEncoding(gameId) ?? AndroidTextEncoding.Auto,
++        };
++        bool chinese = encoding == AndroidTextEncoding.Gbk;
++        if (encoding == AndroidTextEncoding.Auto)
+         {
+             ulong started = Time.GetTicksMsec();
+             translated = AndroidChineseText.FindTranslatedScript(catalog, assets, table, looseRoots);
+diff --git a/android/godot/AndroidMain.LibraryHooks.cs b/android/godot/AndroidMain.LibraryHooks.cs
+index 0822ebbba06213e568fa3c4c72090078745119fd..fc05d87ea5669a65fd31f9ee970648acc03ccfba 100644
+--- a/android/godot/AndroidMain.LibraryHooks.cs
++++ b/android/godot/AndroidMain.LibraryHooks.cs
+@@ -2,6 +2,7 @@ using Godot;
+ using Ome.Android.Hosting;
+ using Ome.Engine.Hosting;
+ using Ome.Engine.Persistence;
++using static Ome.Android.Hosting.AndroidUiText;
+ 
+ public partial class AndroidMain
+ {
+@@ -67,7 +68,7 @@ public partial class AndroidMain
+             var panel = new AndroidLibraryOverlay { ZIndex = 40 };
+             AddChild(panel);
+             panel.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+-            panel.Initialize(_safLibrary, _safImport, InterfacePixels(18), InterfacePixels(44));
++            panel.Initialize(_safLibrary, _safImport, InterfacePixels);
+             panel.CloseRequested += CloseSafLibrary;
+             panel.OpenRequested += UseSafGame;
+             _safOverlay = panel;
+@@ -97,15 +98,6 @@ public partial class AndroidMain
+         BeginScan();
+     }
+ 
+-    private void AddSafLibraryButton(Container layout)
+-    {
+-        if (_safLibrary == null) return;
+-        var button = new Button { Text = "游戏库", CustomMinimumSize = new Vector2(0, InterfacePixels(52)) };
+-        button.AddThemeFontOverride("font", UiFont());
+-        button.Pressed += ShowSafLibrary;
+-        layout.AddChild(button);
+-    }
+-
+     private void SetSafSession(string root, string gameId)
+         => (_safRunningRoot, _safRunningGame) = (root, gameId);
+ 
+@@ -113,14 +105,14 @@ public partial class AndroidMain
+     {
+         if (_waits is not { } waits || _saves is not { } saves || _androidSaveStore is not { } store
+             || _safRunningGame is not { } gameId)
+-            throw new InvalidOperationException("当前游戏没有可导出的存档。");
++            throw new InvalidOperationException(T("The current game has no saves to export.", "当前游戏没有可导出的存档。"));
+ 
+         if (!waits.TryInvoke(() =>
+             {
+                 saves.Profile.Save(store, NativeSystemTime.FromLocalDateTime(DateTime.Now), saves.AccumulatedPlaySeconds);
+                 return store.CaptureCheckpoint();
+             }, 1500, out string? checkpoint) || checkpoint == null)
+-            throw new IOException("没有生成新的存档快照，请回到游戏后重试。");
++            throw new IOException(T("No new save snapshot was made. Return to the game and retry.", "没有生成新的存档快照，请回到游戏后重试。"));
+         return (checkpoint, gameId);
+     }
+ 
+@@ -128,7 +120,7 @@ public partial class AndroidMain
+     {
+         if (_paused || _runLock == null || _waits is not { } waits
+             || _androidSaveStore is not { } store || _safRunningRoot is not { } gameRoot || gameId != _safRunningGame)
+-            throw new InvalidOperationException("请在备份所属游戏中恢复存档。");
++            throw new InvalidOperationException(T("Restore this backup from the game it belongs to.", "请在备份所属游戏中恢复存档。"));
+         try
+         {
+             if (!waits.TryInvoke(() =>
+@@ -145,7 +137,7 @@ public partial class AndroidMain
+                         throw;
+                     }
+                 }, 1500, out _))
+-                throw new IOException("游戏未到达存档安全点，请重试。");
++                throw new IOException(T("The game did not reach a point where saves can be replaced. Retry.", "游戏未到达存档安全点，请重试。"));
+             _safRestartAfterRestore = true;
+         }
+         catch
+diff --git a/android/godot/AndroidMain.UiLanguage.cs b/android/godot/AndroidMain.UiLanguage.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..857e8d7d3a9e615f47ff751c2a673dd4431a960c
+--- /dev/null
++++ b/android/godot/AndroidMain.UiLanguage.cs
+@@ -0,0 +1,85 @@
++using Godot;
++using Ome.Android.Hosting;
++using static Ome.Android.Hosting.AndroidUiText;
++
++public partial class AndroidMain
++{
++    private const string UiLanguageFile = "user://android-ui-language.txt";
++    private Font? _chineseUiFont;
++    private Font? _uiFont;
++
++    private static string AlternateUiLanguage => Chinese ? "English" : "简体中文";
++
++    private void ReadUiLanguage()
++    {
++        string? saved = null;
++        try { saved = System.IO.File.ReadAllText(ProjectSettings.GlobalizePath(UiLanguageFile)).Trim(); }
++        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
++        {
++            if (error is not FileNotFoundException) GD.PushWarning($"[android-ui] {error.Message}");
++        }
++        AndroidUiText.Select(saved, OS.GetLocaleLanguage());
++        ApplyUiFont();
++    }
++
++    private void ApplyUiFont()
++    {
++        _chineseUiFont ??= LoadChineseUiFont();
++        Font japanese = ShellAssets.Font;
++        Font primary = Chinese && _chineseUiFont != null ? _chineseUiFont : japanese;
++        Font? fallback = primary == japanese ? _chineseUiFont : japanese;
++        var font = new FontVariation { BaseFont = primary };
++        if (fallback != null) font.Fallbacks = [fallback];
++        _uiFont = font;
++        ApplyUiTheme();
++    }
++
++    private void ApplyUiTheme()
++    {
++        if (_uiFont != null) Theme = AndroidUiStyle.Build(_uiFont, InterfacePixels);
++    }
++
++    private Font? LoadChineseUiFont()
++    {
++        if (ChineseFonts() is not { } fonts) return null;
++        foreach (string family in ChineseFontFamilies)
++        {
++            if (fonts.Resolve(family, 400) is not { } choice) continue;
++            var file = new FontFile();
++            if (file.LoadDynamicFont(choice.Face.Source) != Error.Ok) continue;
++            file.SetFaceIndex(0, choice.Face.Index);
++            if (choice.Instance == null) return file;
++            var coordinates = new Godot.Collections.Dictionary();
++            foreach ((string axis, float value) in choice.Instance.Coordinates) coordinates[axis] = value;
++            return new FontVariation { BaseFont = file, VariationOpentype = coordinates };
++        }
++        return null;
++    }
++
++    private void SwitchUiLanguage()
++    {
++        string language = Chinese ? "en" : "zh-Hans";
++        try
++        {
++            string path = ProjectSettings.GlobalizePath(UiLanguageFile);
++            System.IO.File.WriteAllText(path + ".tmp", language);
++            System.IO.File.Move(path + ".tmp", path, overwrite: true);
++        }
++        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
++        {
++            GD.PushWarning($"[android-ui] {error.Message}");
++        }
++        AndroidUiText.Select(language, null);
++        ApplyUiFont();
++        _safOverlay?.QueueFree();
++        _safOverlay = null;
++        _safImport?.ClearStatus();
++        if (_startupPage == null)
++        {
++            LayoutTouchOverlay();
++            OpenExitConfirmation();
++        }
++        else if (_scan == null) BeginScan();
++        else ShowSearchPage();
++    }
++}
+diff --git a/android/godot/AndroidMain.cs b/android/godot/AndroidMain.cs
+index a23ae9a94fe7a4e45e6dc8fd2e8893d887312357..0d604e91542e62b71d1ec1b2ec36c8d86dc7ef7d 100644
+--- a/android/godot/AndroidMain.cs
++++ b/android/godot/AndroidMain.cs
+@@ -1,6 +1,7 @@
+ using Godot;
+ using Ome.Engine.Hosting;
+ using System.Text.Json;
++using static Ome.Android.Hosting.AndroidUiText;
+ 
+ public partial class AndroidMain : Control
+ {
+@@ -18,35 +19,21 @@ public partial class AndroidMain : Control
+ 
+     public override void _Ready()
+     {
+-        Theme = new Theme { DefaultFont = UiFont() };
++        ReadUiLanguage();
+         GetTree().QuitOnGoBack = false;
+         GetTree().Root.GuiEmbedSubwindows = true;
++        Resized += ApplyUiTheme;
+         Resized += LayoutGame;
+         _ready = true;
+         BeginScan();
+     }
+ 
+-    private static Font? _uiFont;
+-
+-    internal static Font UiFont()
+-    {
+-        if (_uiFont != null) return _uiFont;
+-        var font = new SystemFont
+-        {
+-            FontNames = ["Noto Sans CJK SC", "Noto Sans SC", "Droid Sans Fallback", "sans-serif"],
+-            Antialiasing = TextServer.FontAntialiasing.Gray,
+-            Hinting = TextServer.Hinting.Light,
+-            Fallbacks = [ShellAssets.Font],
+-        };
+-        return _uiFont = font;
+-    }
+-
+     private void BeginScan()
+     {
+         if (_scan != null || _exiting) return;
+         StopSession();
+         _scanResults.Clear();
+-        ShowStartupPage("正在查找游戏文件…");
++        ShowSearchPage();
+         string[] args = OS.GetCmdlineUserArgs();
+ 
+         try
+@@ -64,11 +51,9 @@ public partial class AndroidMain : Control
+             }
+             string workingDirectory = ProjectSettings.GlobalizePath("user://");
+             string? external = OS.HasFeature("android") ? ExternalFilesDirectory() : null;
+-            string configPath = ResolveLaunchConfigPath(args, ProjectSettings.GlobalizePath(LaunchConfig));
+-            AndroidLaunchConfig initialConfig = ReadConfig(configPath);
+-            _config = initialConfig;
+-            if (!initialConfig.TynHost) InitializeSafLibrary(external, workingDirectory);
++            InitializeSafLibrary(external, workingDirectory);
+             _installDestination = external == null ? null : Path.Combine(external, "games");
++            string configPath = ProjectSettings.GlobalizePath(LaunchConfig);
+             CancellationToken cancellation = _closing.Token;
+             var library = _safLibrary;
+             string? chosenRoot = _safSelectedRoot;
+@@ -96,7 +81,7 @@ public partial class AndroidMain : Control
+         try
+         {
+             AndroidGameInstall install = completed.GetAwaiter().GetResult()
+-                ?? throw new DirectoryNotFoundException("未找到可读取的游戏目录。");
++                ?? throw new DirectoryNotFoundException(T("No readable game installation was found.", "未找到可读取的游戏。"));
+             StartSession(install, _config);
+             CloseStartupPage();
+             RefreshGuiTouch();
+@@ -107,17 +92,6 @@ public partial class AndroidMain : Control
+         }
+     }
+ 
+-    private static string ResolveLaunchConfigPath(string[] args, string fallback)
+-    {
+-        string? dataRoot = ArgumentValue(args, "--data-root");
+-        if (!string.IsNullOrWhiteSpace(dataRoot))
+-        {
+-            string hostConfig = Path.Combine(dataRoot, "tyn-launch.json");
+-            if (System.IO.File.Exists(hostConfig)) return hostConfig;
+-        }
+-        return fallback;
+-    }
+-
+     private static AndroidLaunchConfig ReadConfig(string path)
+     {
+         try { return AndroidLaunchConfig.Parse(System.IO.File.ReadAllText(path)); }
+@@ -127,7 +101,7 @@ public partial class AndroidMain : Control
+         }
+         catch (Exception error) when (error is JsonException or IOException or UnauthorizedAccessException)
+         {
+-            throw new InvalidDataException($"{LaunchConfig} 解析失败：{error.Message}，请修改或删除后重试。", error);
++            throw new InvalidDataException(T($"{LaunchConfig}: {error.Message} Edit or remove this file and retry.", $"{LaunchConfig}：{error.Message} 请修改或删除该文件后重试。"), error);
+         }
+     }
+ 
+@@ -141,14 +115,14 @@ public partial class AndroidMain : Control
+                 ?? throw new InvalidOperationException("Android application context is unavailable.");
+             // Godot 4.7's Java bridge expects a String argument. Android resolves the empty type to the files root.
+             using var directory = CallJava(context, "getExternalFilesDir", "").AsGodotObject() as JavaObject
+-                ?? throw new IOException("Android external storage is unavailable.");
++                ?? throw new IOException(T("Android external storage is unavailable.", "Android 外部存储不可用。"));
+             string path = CallJava(directory, "getAbsolutePath").AsString();
+             if (Path.IsPathFullyQualified(path)) return path;
+             throw new IOException("Android returned no absolute external files directory.");
+         }
+         catch (Exception error)
+         {
+-            _scanResults.Add($"应用专属外部存储\n  {error.Message}");
++            _scanResults.Add(T($"App-specific external storage\n  {error.Message}", $"应用专属外部存储\n  {error.Message}"));
+             return null;
+         }
+     }
+@@ -171,74 +145,128 @@ public partial class AndroidMain : Control
+             Finish(1);
+             return;
+         }
+-        if (_config.TynHost)
+-        {
+-            string checkedRoots = _scanResults.Count == 0 ? "" : "\n\n已检查路径\n" + string.Join("\n\n", _scanResults);
+-            ShowStartupPage($"{error.Message}{checkedRoots}", canRetry: false, canClose: true);
+-            return;
+-        }
+-        string destination = _installDestination ?? "应用专属外部存储下的 games 目录";
++        string destination = _installDestination ?? T("the app-specific external files directory under games", "应用专属外部存储下的 games 目录");
+         string help = _packageChecked
+-            ? "请将包含 SYS4INI.BIN 的完整游戏目录复制到 /sdcard/Download/OME/，如系统限制访问也可放入：\n"
+-              + destination
+-            : "请重新安装宿主 APK 以恢复内置运行资源。";
+-        string checkedRootsFallback = _scanResults.Count == 0 ? "" : "\n\n已检查路径\n" + string.Join("\n\n", _scanResults);
+-        ShowStartupPage($"{error.Message}\n\n{help}{checkedRootsFallback}", canRetry: true);
++            ? T("Copy the whole installed game folder (the one holding SYS4INI.BIN) into /sdcard/Download/OME/, "
++                + $"or, if Android denies access there, into:\n{destination}",
++                $"请将含 SYS4INI.BIN 的完整游戏目录复制到 /sdcard/Download/OME/。如果系统不允许访问，请放入：\n{destination}")
++            : T("Reinstall the Android Debug APK to restore the packaged runtime resources.", "请重新安装 Android Debug APK，以恢复内置运行资源。");
++        ShowStartupPage(error.Message, help, string.Join("\n", _scanResults), failed: true);
+     }
+ 
+-    private void ShowStartupPage(string details, bool canRetry = false, bool canClose = false)
++    private void ShowSearchPage() => ShowStartupPage(T("Looking for game files…", "正在查找游戏文件…"));
++
++    private void ShowStartupPage(string message, string help = "", string details = "", bool failed = false)
+     {
+         CloseStartupPage();
+-        var background = new ColorRect { Color = new Color("#20252e"), ZIndex = 30 };
++        var background = new ColorRect { Color = AndroidUiStyle.Background, ZIndex = 30 };
+         _startupPage = background;
+         AddChild(background);
+         background.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
++        if (failed) FillFailurePage(background, message, help, details);
++        else FillSearchPage(background, message);
++        RefreshGuiTouch();
++    }
++
++    private void FillSearchPage(Control page, string message)
++    {
++        var center = new CenterContainer();
++        page.AddChild(center);
++        center.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
++        var layout = new VBoxContainer();
++        center.AddChild(layout);
++        layout.AddThemeConstantOverride("separation", InterfacePixels(14));
++        AddIcon(layout, 96);
++        layout.AddChild(new Label
++        {
++            Text = "OpenMaidEngine",
++            ThemeTypeVariation = AndroidUiStyle.Heading,
++            HorizontalAlignment = HorizontalAlignment.Center,
++        });
++        layout.AddChild(new Label
++        {
++            Text = message,
++            ThemeTypeVariation = AndroidUiStyle.Dim,
++            HorizontalAlignment = HorizontalAlignment.Center,
++        });
++    }
++
++    private void FillFailurePage(Control page, string message, string help, string details)
++    {
+         var margin = new MarginContainer();
+-        background.AddChild(margin);
++        page.AddChild(margin);
+         margin.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+         foreach (string edge in new[] { "left", "top", "right", "bottom" })
+-            margin.AddThemeConstantOverride("margin_" + edge, InterfacePixels(24));
++            margin.AddThemeConstantOverride("margin_" + edge, InterfacePixels(28));
+         var layout = new VBoxContainer();
+         margin.AddChild(layout);
+-        var heading = new Label { Text = canRetry ? "OpenMaidEngine 无法启动" : "OpenMaidEngine" };
+-        heading.AddThemeFontOverride("font", UiFont());
+-        heading.AddThemeFontSizeOverride("font_size", InterfacePixels(28));
+-        layout.AddChild(heading);
+-        var scroll = new ScrollContainer
++        layout.AddThemeConstantOverride("separation", InterfacePixels(16));
++
++        var header = new HBoxContainer();
++        layout.AddChild(header);
++        header.AddThemeConstantOverride("separation", InterfacePixels(14));
++        AddIcon(header, 48);
++        header.AddChild(new Label
++        {
++            Text = T("OpenMaidEngine could not start", "OpenMaidEngine 无法启动"),
++            ThemeTypeVariation = AndroidUiStyle.Heading,
++            SizeFlagsHorizontal = SizeFlags.ExpandFill,
++        });
++        AddPageButton(header, AlternateUiLanguage, SwitchUiLanguage);
++
++        var pane = new PanelContainer
+         {
++            ThemeTypeVariation = AndroidUiStyle.Pane,
+             SizeFlagsVertical = SizeFlags.ExpandFill,
+-            HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled,
+         };
+-        layout.AddChild(scroll);
+-        var text = new Label
++        layout.AddChild(pane);
++        var scroll = new ScrollContainer { HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled };
++        pane.AddChild(scroll);
++        var text = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
++        scroll.AddChild(text);
++        text.AddThemeConstantOverride("separation", InterfacePixels(14));
++        AddPageText(text, message).AddThemeColorOverride("font_color", AndroidUiStyle.Warning);
++        AddPageText(text, help);
++        if (details.Length != 0)
++            AddPageText(text, T("Checked locations", "已检查的位置") + "\n" + details, AndroidUiStyle.Dim);
++
++        var actions = new HBoxContainer();
++        layout.AddChild(actions);
++        if (_safLibrary != null)
++            AddPageButton(actions, T("Game library", "游戏库"), ShowSafLibrary, AndroidUiStyle.Primary);
++        AddPageButton(actions, T("Retry scan", "重新扫描"), BeginScan,
++                      _safLibrary == null ? AndroidUiStyle.Primary : "");
++    }
++
++    private void AddIcon(Container parent, int size) => parent.AddChild(new TextureRect
++    {
++        Texture = ShellAssets.IconTexture(InterfacePixels(size)),
++        StretchMode = TextureRect.StretchModeEnum.KeepCentered,
++    });
++
++    private static Label AddPageText(Control parent, string text, string variation = "")
++    {
++        var label = new Label
+         {
+-            Text = details,
++            Text = text,
++            ThemeTypeVariation = variation,
+             SizeFlagsHorizontal = SizeFlags.ExpandFill,
+             AutowrapMode = TextServer.AutowrapMode.WordSmart,
+         };
+-        text.AddThemeFontOverride("font", UiFont());
+-        text.AddThemeFontSizeOverride("font_size", InterfacePixels(20));
+-        scroll.AddChild(text);
+-        if (canRetry)
+-        {
+-            var retry = new Button { Text = "重新扫描", SizeFlagsHorizontal = SizeFlags.ShrinkBegin };
+-            retry.CustomMinimumSize = new Vector2(InterfacePixels(144), InterfacePixels(52));
+-            retry.AddThemeFontOverride("font", UiFont());
+-            retry.AddThemeFontSizeOverride("font_size", InterfacePixels(20));
+-            retry.Pressed += BeginScan;
+-            layout.AddChild(retry);
+-            AddSafLibraryButton(layout);
+-        }
+-        else if (canClose)
++        parent.AddChild(label);
++        return label;
++    }
++
++    private void AddPageButton(Container parent, string text, Action action, string variation = "")
++    {
++        var button = new Button
+         {
+-            var close = new Button { Text = "关闭", SizeFlagsHorizontal = SizeFlags.ShrinkBegin };
+-            close.CustomMinimumSize = new Vector2(InterfacePixels(144), InterfacePixels(52));
+-            close.AddThemeFontOverride("font", UiFont());
+-            close.AddThemeFontSizeOverride("font_size", InterfacePixels(20));
+-            close.Pressed += () => Finish(1);
+-            layout.AddChild(close);
+-        }
+-        RefreshGuiTouch();
++            Text = text,
++            ThemeTypeVariation = variation,
++            CustomMinimumSize = new Vector2(InterfacePixels(112), InterfacePixels(48)),
++        };
++        button.Pressed += action;
++        parent.AddChild(button);
+     }
+ 
+     private void CloseStartupPage()
+diff --git a/android/godot/AndroidSafImport.cs b/android/godot/AndroidSafImport.cs
+index 547a91d88ec317181e2a053598682081a77dd97e..6ffe6c1f11e6300ed518ef58d8254bc87c12522c 100644
+--- a/android/godot/AndroidSafImport.cs
++++ b/android/godot/AndroidSafImport.cs
+@@ -2,6 +2,7 @@ using Godot;
+ using Ome.Android.Hosting;
+ using System.Globalization;
+ using File = System.IO.File;
++using static Ome.Android.Hosting.AndroidUiText;
+ 
+ public enum AndroidSafState
+ {
+@@ -47,7 +48,7 @@ public sealed class AndroidSafImport : IDisposable
+             foreach (var (name, callback) in _signals)
+             {
+                 Error error = _plugin.Connect(name, callback);
+-                if (error != Error.Ok) throw new InvalidOperationException($"无法连接 SAF 信号 {name} ({error})。");
++                if (error != Error.Ok) throw new InvalidOperationException(T($"The SAF signal {name} could not be connected ({error}).", $"无法连接 SAF 信号 {name} ({error})。"));
+                 connected++;
+             }
+         }
+@@ -60,13 +61,13 @@ public sealed class AndroidSafImport : IDisposable
+ 
+     public void OpenGameDirectory()
+     {
+-        if (!Begin("tree", AndroidSafState.PickingDirectory, "请选择含 SYS4INI.BIN 的游戏目录。")) return;
++        if (!Begin("tree", AndroidSafState.PickingDirectory, T("Choose the game folder that holds SYS4INI.BIN.", "请选择含 SYS4INI.BIN 的游戏目录。"))) return;
+         StartNative("openGameDirectoryPicker");
+     }
+ 
+     public void ImportArchive()
+     {
+-        if (!Begin("import", AndroidSafState.PickingArchive, "请选择存档 ZIP。")) return;
++        if (!Begin("import", AndroidSafState.PickingArchive, T("Choose a save ZIP.", "请选择存档 ZIP。"))) return;
+         _path = _library.NewArchivePath();
+         StartNative("importArchiveFile", _path);
+     }
+@@ -86,9 +87,14 @@ public sealed class AndroidSafImport : IDisposable
+         SetStatus(AndroidSafState.Idle, "");
+     }
+ 
++    public void ClearStatus()
++    {
++        if (!IsBusy) SetStatus(AndroidSafState.Idle, "");
++    }
++
+     public void ExportArchive(string checkpoint, string gameId)
+     {
+-        if (!Begin("export", AndroidSafState.PreparingArchive, "正在打包已完成的存档快照。")) return;
++        if (!Begin("export", AndroidSafState.PreparingArchive, T("Packing the save snapshot.", "正在打包已完成的存档快照。"))) return;
+         string path = _library.NewArchivePath();
+         _path = path;
+         var cancellation = _cancellation!.Token;
+@@ -102,7 +108,7 @@ public sealed class AndroidSafImport : IDisposable
+         _onWorkFinished = () =>
+         {
+             cancellation.ThrowIfCancellationRequested();
+-            SetStatus(AndroidSafState.PickingArchive, "请选择存档 ZIP 的保存位置。");
++            SetStatus(AndroidSafState.PickingArchive, T("Choose where to save the ZIP.", "请选择存档 ZIP 的保存位置。"));
+             StartNative("exportArchiveFile", path, $"{gameId}-saves-{DateTime.Now:yyyyMMdd-HHmmss}.zip");
+         };
+     }
+@@ -112,7 +118,7 @@ public sealed class AndroidSafImport : IDisposable
+         if (!IsBusy || Status.State == AndroidSafState.Cancelling) return;
+         _cancellation!.Cancel();
+         if (_work == null) _plugin.Call("cancelOperation");
+-        SetStatus(AndroidSafState.Cancelling, "正在取消，等待当前操作完成清理。");
++        SetStatus(AndroidSafState.Cancelling, T("Cancelling. Waiting for cleanup.", "正在取消，等待当前操作完成清理。"));
+     }
+ 
+     public void Poll()
+@@ -152,7 +158,7 @@ public sealed class AndroidSafImport : IDisposable
+         {
+             _operation = "copy";
+             _path = _library.NewImportPath();
+-            SetStatus(AndroidSafState.CheckingSpace, "正在查询目录大小和可用空间。");
++            SetStatus(AndroidSafState.CheckingSpace, T("Checking the folder size and free space.", "正在查询目录大小和可用空间。"));
+             RequireSpace(_library.GamesDirectory);
+             StartNative("startCopyTreeToDir", uri, _path);
+         }
+@@ -163,9 +169,9 @@ public sealed class AndroidSafImport : IDisposable
+     {
+         if (_operation != kind || _cancellation!.IsCancellationRequested) return;
+         if (phase == "checking")
+-            SetStatus(AndroidSafState.CheckingSpace, "正在查询来源大小和可用空间。");
++            SetStatus(AndroidSafState.CheckingSpace, T("Checking the source size and free space.", "正在查询来源大小和可用空间。"));
+         else
+-            SetStatus(AndroidSafState.Copying, kind == "export" ? "正在导出存档。" : "正在复制。",
++            SetStatus(AndroidSafState.Copying, kind == "export" ? T("Exporting saves.", "正在导出存档。") : T("Copying.", "正在复制。"),
+                       ParseBytes(completed), ParseBytes(total));
+     }
+ 
+@@ -174,7 +180,7 @@ public sealed class AndroidSafImport : IDisposable
+         if (_operation != kind) return;
+         if (kind == "export")
+         {
+-            string message = DeleteArchive() is { } problem ? $"存档已导出。{problem}" : "存档已导出。";
++            string message = DeleteArchive() is { } problem ? T($"Saves exported. {problem}", $"存档已导出。{problem}") : T("Saves exported.", "存档已导出。");
+             Finish(AndroidSafState.Finished, message);
+             return;
+         }
+@@ -186,7 +192,7 @@ public sealed class AndroidSafImport : IDisposable
+         }
+         string path = _path!;
+         var cancellation = _cancellation.Token;
+-        SetStatus(AndroidSafState.Validating, kind == "copy" ? "正在校验游戏目录。" : "正在校验存档 ZIP。");
++        SetStatus(AndroidSafState.Validating, kind == "copy" ? T("Checking the game folder.", "正在校验游戏目录。") : T("Checking the save ZIP.", "正在校验存档 ZIP。"));
+         if (kind == "copy")
+         {
+             Task<AndroidLibraryGame> work = Task.Run(() => _library.CommitImport(path, cancellation), cancellation);
+@@ -194,7 +200,7 @@ public sealed class AndroidSafImport : IDisposable
+             _onWorkFinished = () =>
+             {
+                 AndroidLibraryGame game = work.GetAwaiter().GetResult();
+-                Finish(AndroidSafState.Finished, $"已安装并选中 {game.Title}。");
++                Finish(AndroidSafState.Finished, T($"Installed and selected {game.Title}.", $"已安装并选中 {game.Title}。"));
+                 GameCommitted?.Invoke(game);
+             };
+         }
+@@ -207,7 +213,7 @@ public sealed class AndroidSafImport : IDisposable
+                 string game = work.GetAwaiter().GetResult();
+                 cancellation.ThrowIfCancellationRequested();
+                 ValidatedArchive = (path, game);
+-                Finish(AndroidSafState.Finished, $"已校验 {game} 的备份。确认恢复后将重新启动游戏。");
++                Finish(AndroidSafState.Finished, T($"The backup of {game} is valid. Restoring it restarts the game.", $"已校验 {game} 的备份。确认恢复后将重新启动游戏。"));
+             };
+         }
+     }
+@@ -217,10 +223,10 @@ public sealed class AndroidSafImport : IDisposable
+         if (_operation != kind) return;
+         string reason = code switch
+         {
+-            "permission_revoked" => "文档访问授权失效，请重新选择。",
+-            "no_space" => "目标存储空间不足。",
+-            "cleanup_failed" => "暂存清理失败。",
+-            _ => "",
++            "permission_revoked" => T("Access to the document was revoked. Select it again. ", "文档访问授权失效，请重新选择。"),
++            "no_space" => T("The destination is out of space. ", "目标存储空间不足。"),
++            "cleanup_failed" => T("Cleanup failed. ", "暂存清理失败。"),
++            _ => T("The file operation failed. ", "文件操作失败。"),
+         };
+         RollBack($"{reason}{detail}");
+     }
+@@ -234,7 +240,8 @@ public sealed class AndroidSafImport : IDisposable
+     {
+         try
+         {
+-            if (!_plugin.Call(method, arguments).AsBool()) RollBack("SAF 插件正忙，请稍后重试。");
++            _plugin.Call("setChineseUi", Chinese);
++            if (!_plugin.Call(method, arguments).AsBool()) RollBack(T("The file picker is busy. Retry later.", "SAF 插件正忙，请稍后重试。"));
+         }
+         catch (Exception error) { RollBack(error.Message); }
+     }
+@@ -248,7 +255,7 @@ public sealed class AndroidSafImport : IDisposable
+     private void RollBack(string? message)
+     {
+         if (!IsBusy) return;
+-        SetStatus(AndroidSafState.RollingBack, "正在清理暂存。");
++        SetStatus(AndroidSafState.RollingBack, T("Cleaning up.", "正在清理暂存。"));
+         try
+         {
+             if (_operation == "copy" && _path != null) _library.DiscardImport(_path);
+@@ -256,9 +263,9 @@ public sealed class AndroidSafImport : IDisposable
+         }
+         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+         {
+-            message = $"{message} 暂存清理失败：{error.Message}".Trim();
++            message = T($"{message} Cleanup failed: {error.Message}", $"{message} 暂存清理失败：{error.Message}").Trim();
+         }
+-        Finish(message == null ? AndroidSafState.Cancelled : AndroidSafState.Failed, message ?? "已取消。");
++        Finish(message == null ? AndroidSafState.Cancelled : AndroidSafState.Failed, message ?? T("Cancelled.", "已取消。"));
+     }
+ 
+     private string? DeleteArchive()
+@@ -267,7 +274,7 @@ public sealed class AndroidSafImport : IDisposable
+         try { File.Delete(_path); return null; }
+         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+         {
+-            return $"暂存清理将在下次启动重试：{error.Message}";
++            return T($"Cleanup will be retried at the next start: {error.Message}", $"暂存清理将在下次启动重试：{error.Message}");
+         }
+     }
+ 
+diff --git a/android/godot/AndroidScreenshots.cs b/android/godot/AndroidScreenshots.cs
+index f1df5ebaeb6879d6c308b42232c4e20c33ef1d30..dcc291882fb57fd7b5ba30b50de4ff832a783cdf 100644
+--- a/android/godot/AndroidScreenshots.cs
++++ b/android/godot/AndroidScreenshots.cs
+@@ -1,4 +1,5 @@
+ using Godot;
++using static Ome.Android.Hosting.AndroidUiText;
+ 
+ public partial class AndroidMain
+ {
+@@ -12,34 +13,33 @@ public partial class AndroidMain
+             string name = $"{DateTime.UtcNow:yyyyMMdd-HHmmss-fff}-{Time.GetTicksMsec()}.png";
+             string path = $"{folder}/{name}";
+             using Image image = _gameViewport.GetTexture().GetImage();
+-            if (image.IsEmpty()) throw new IOException("游戏尚未渲染画面，无法截图。");
++            if (image.IsEmpty()) throw new IOException(T("The game has not rendered a frame.", "游戏尚未渲染画面。"));
+             Error error = image.SavePng(path);
+             if (error != Error.Ok) throw new IOException(error.ToString());
+             GD.Print($"[android-screenshot] {path}");
+-            ShowScreenshotNotice("截图已保存");
++            ShowScreenshotNotice(T("Screenshot saved", "截图已保存"));
+         }
+         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+         {
+             GD.PushWarning($"[android-screenshot] {error.Message}");
+-            ShowScreenshotNotice("截图保存失败");
++            ShowScreenshotNotice(T("Screenshot failed", "截图失败"));
+         }
+     }
+ 
+     private void ShowScreenshotNotice(string message)
+     {
+-        var toast = new Label
+-        {
+-            Text = message,
+-            HorizontalAlignment = HorizontalAlignment.Center,
+-            MouseFilter = MouseFilterEnum.Ignore,
+-            ZIndex = 10,
+-        };
+-        toast.AddThemeFontOverride("font", UiFont());
+-        toast.AddThemeFontSizeOverride("font_size", InterfacePixels(20));
+-        toast.AddThemeConstantOverride("outline_size", 6);
+-        AddChild(toast);
+-        toast.SetAnchorsAndOffsetsPreset(LayoutPreset.BottomWide);
+-        toast.OffsetTop = -InterfacePixels(52);
+-        GetTree().CreateTimer(1.6).Timeout += toast.QueueFree;
++        var center = new CenterContainer { MouseFilter = MouseFilterEnum.Ignore, ZIndex = 10 };
++        AddChild(center);
++        center.SetAnchorsAndOffsetsPreset(LayoutPreset.BottomWide);
++        center.OffsetTop = -InterfacePixels(72);
++        var toast = new PanelContainer { MouseFilter = MouseFilterEnum.Ignore };
++        toast.AddThemeStyleboxOverride("panel", AndroidUiStyle.Box(AndroidUiStyle.Raised with { A = 0.94f },
++            AndroidUiStyle.Border, InterfacePixels(1), InterfacePixels(18), InterfacePixels(18), InterfacePixels(8)));
++        center.AddChild(toast);
++        toast.AddChild(new Label { Text = message });
++        Tween fade = center.CreateTween();
++        fade.TweenInterval(1.4);
++        fade.TweenProperty(center, "modulate:a", 0f, 0.25);
++        fade.TweenCallback(Callable.From(center.QueueFree));
+     }
+ }
+diff --git a/android/godot/AndroidTouchOverlay.cs b/android/godot/AndroidTouchOverlay.cs
+index f6702cb4cd33cbb5420133b1cbaac99224b2adb6..cce30b0d848d20ef9ab071493d8a6a19a205ff00 100644
+--- a/android/godot/AndroidTouchOverlay.cs
++++ b/android/godot/AndroidTouchOverlay.cs
+@@ -1,5 +1,6 @@
+ using Godot;
+ using Ome.Engine.Hosting;
++using static Ome.Android.Hosting.AndroidUiText;
+ 
+ public partial class AndroidMain
+ {
+@@ -15,43 +16,33 @@ public partial class AndroidMain
+ 
+     private void CreateTouchOverlay()
+     {
+-        if (!_config.TouchControls) return;
+         _touchOverlay = new Control { MouseFilter = MouseFilterEnum.Ignore, ZIndex = 5 };
+         AddChild(_touchOverlay);
+         _touchOverlay.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+-        foreach ((Shortcut action, string label) in new (Shortcut, string)[]
++        foreach (Shortcut action in Enum.GetValues<Shortcut>())
+         {
+-            (Shortcut.Cancel, "右键"), (Shortcut.Menu, "菜单"), (Shortcut.Log, "历史"),
+-            (Shortcut.Auto, "自动"), (Shortcut.Skip, "快进"), (Shortcut.Screenshot, "截图"),
+-            (Shortcut.Library, "游戏库"), (Shortcut.Toggle, "隐藏"),
+-        })
+-        {
+-            if (action == Shortcut.Library && (_safLibrary == null || _config.TynHost)) continue;
++            if (action == Shortcut.Library && _safLibrary == null) continue;
+             var button = new Button
+             {
+-                Text = label,
+                 FocusMode = FocusModeEnum.None,
+                 MouseFilter = MouseFilterEnum.Ignore,
+                 ToggleMode = true,
+                 ClipText = true,
+-                Modulate = new Color(1, 1, 1, 0.84f),
++                IconAlignment = HorizontalAlignment.Center,
++                VerticalIconAlignment = VerticalAlignment.Top,
+             };
+-            button.AddThemeFontOverride("font", UiFont());
+-            button.AddThemeStyleboxOverride("normal", ShortcutStyle(new Color("#29333f")));
+-            button.AddThemeStyleboxOverride("pressed", ShortcutStyle(new Color("#315e79")));
++            // A button is as tall as its largest style, so the theme's roomier ones are all replaced.
++            foreach (string state in new[] { "normal", "hover", "disabled" })
++                button.AddThemeStyleboxOverride(state, ShortcutStyle(AndroidUiStyle.Surface, AndroidUiStyle.Border));
++            foreach (string state in new[] { "pressed", "hover_pressed" })
++                button.AddThemeStyleboxOverride(state, ShortcutStyle(new Color("2f4a8a"), AndroidUiStyle.Accent));
+             _shortcuts.Add(action, button);
+             _touchOverlay.AddChild(button);
+         }
+     }
+ 
+-    private static StyleBoxFlat ShortcutStyle(Color color) => new()
+-    {
+-        BgColor = color,
+-        CornerRadiusTopLeft = 8,
+-        CornerRadiusTopRight = 8,
+-        CornerRadiusBottomLeft = 8,
+-        CornerRadiusBottomRight = 8,
+-    };
++    private StyleBoxFlat ShortcutStyle(Color fill, Color border)
++        => AndroidUiStyle.Box(fill with { A = 0.85f }, border, InterfacePixels(1), InterfacePixels(10), 0, InterfacePixels(6));
+ 
+     private void LayoutTouchOverlay()
+     {
+@@ -59,9 +50,11 @@ public partial class AndroidMain
+         Place(LeftShortcuts, right: false);
+         Place(!_overlayExpanded ? [Shortcut.Toggle]
+             : _shortcuts.ContainsKey(Shortcut.Library) ? LibraryShortcuts : RightShortcuts, right: true);
+-        _shortcuts[Shortcut.Toggle].Text = _overlayExpanded ? "隐藏" : "工具";
+         foreach (var (action, button) in _shortcuts)
++        {
++            button.Text = ShortcutLabel(action);
+             button.Visible = action == Shortcut.Toggle || _overlayExpanded;
++        }
+ 
+         void Place(Shortcut[] actions, bool right)
+         {
+@@ -69,13 +62,39 @@ public partial class AndroidMain
+             for (int i = 0; i < rects.Length; i++)
+             {
+                 var button = _shortcuts[actions[i]];
+-                button.AddThemeFontSizeOverride("font_size", InterfacePixels(18));
++                button.Icon = AndroidUiStyle.Icon(ShortcutIcon(actions[i]), InterfacePixels(18));
++                button.AddThemeFontSizeOverride("font_size", InterfacePixels(13));
++                button.AddThemeConstantOverride("h_separation", InterfacePixels(1));
+                 button.Position = new Vector2((float)rects[i].X, (float)rects[i].Y);
+                 button.Size = new Vector2((float)rects[i].Width, (float)rects[i].Height);
+             }
+         }
+     }
+ 
++    private string ShortcutLabel(Shortcut action) => action switch
++    {
++        Shortcut.Cancel => T("R-Click", "右键"),
++        Shortcut.Menu => T("Menu", "菜单"),
++        Shortcut.Log => T("Log", "历史"),
++        Shortcut.Auto => T("Auto", "自动"),
++        Shortcut.Skip => T("Skip", "快进"),
++        Shortcut.Screenshot => T("Shot", "截图"),
++        Shortcut.Library => T("Library", "游戏库"),
++        _ => _overlayExpanded ? T("Hide", "隐藏") : T("Tools", "工具"),
++    };
++
++    private string ShortcutIcon(Shortcut action) => action switch
++    {
++        Shortcut.Cancel => AndroidUiStyle.MouseIcon,
++        Shortcut.Menu => AndroidUiStyle.MenuIcon,
++        Shortcut.Log => AndroidUiStyle.LogIcon,
++        Shortcut.Auto => AndroidUiStyle.AutoIcon,
++        Shortcut.Skip => AndroidUiStyle.SkipIcon,
++        Shortcut.Screenshot => AndroidUiStyle.CameraIcon,
++        Shortcut.Library => AndroidUiStyle.LibraryIcon,
++        _ => _overlayExpanded ? AndroidUiStyle.HideIcon : AndroidUiStyle.ShowIcon,
++    };
++
+     private bool RouteOverlay(int finger, Vector2 position, bool down, bool cancelled)
+     {
+         if (down && !cancelled)
+diff --git a/android/godot/AndroidUiStyle.cs b/android/godot/AndroidUiStyle.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c0e6d19a30a8348fbb3ee41a6555f38c7d00e15
+--- /dev/null
++++ b/android/godot/AndroidUiStyle.cs
+@@ -0,0 +1,124 @@
++using Godot;
++
++/// <summary>The look of the app's own interface, in the colors of the desktop options panel.</summary>
++internal static class AndroidUiStyle
++{
++    public const string Primary = "PrimaryButton", Danger = "DangerButton", Card = "GameCard", Pane = "Pane", Segment = "SegmentButton";
++    public const string Dim = "DimLabel", Heading = "HeadingLabel", Badge = "BadgeLabel";
++
++    public static readonly Color Text = new("e8ebf2"), DimText = new("a3acbe"), Accent = new("8fb0ff"),
++                                 Background = new("12161e"), Surface = new("1c212b"), Raised = new("262d3b"),
++                                 Border = new("3a4458"), Warning = new("ffcf70");
++
++    public const string MouseIcon = "<rect x='6' y='3' width='12' height='18' rx='6'/><path d='M12 3v7h6'/>";
++    public const string MenuIcon = "<path d='M4 7h16M4 12h16M4 17h16'/>";
++    public const string LogIcon = "<circle cx='12' cy='12' r='9'/><path d='M12 7v5l3.5 2'/>";
++    public const string AutoIcon = "<path d='M8 5v14l11-7z'/>";
++    public const string SkipIcon = "<path d='M5 6l6 6-6 6M13 6l6 6-6 6'/>";
++    public const string CameraIcon =
++        "<rect x='3' y='7' width='18' height='13' rx='3'/><circle cx='12' cy='13.5' r='3.5'/><path d='M8 7l1.5-3h5l1.5 3'/>";
++    public const string LibraryIcon =
++        "<rect x='4' y='4' width='6.5' height='6.5' rx='1.5'/><rect x='13.5' y='4' width='6.5' height='6.5' rx='1.5'/>"
++        + "<rect x='4' y='13.5' width='6.5' height='6.5' rx='1.5'/><rect x='13.5' y='13.5' width='6.5' height='6.5' rx='1.5'/>";
++    public const string HideIcon = "<path d='M9 5l7 7-7 7'/>";
++    public const string ShowIcon = "<path d='M15 5l-7 7 7 7'/>";
++
++    private static readonly Dictionary<(string Shape, int Size), Texture2D> Icons = [];
++
++    public static Texture2D Icon(string shape, int size)
++    {
++        if (Icons.TryGetValue((shape, size), out Texture2D? icon)) return icon;
++        using var image = new Image();
++        Error error = image.LoadSvgFromString(
++            "<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' "
++            + $"stroke='#ffffff' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'>{shape}</svg>", size / 24f);
++        if (error != Error.Ok) throw new InvalidOperationException($"An interface icon does not load: {error}");
++        return Icons[(shape, size)] = ImageTexture.CreateFromImage(image);
++    }
++
++    public static StyleBoxFlat Box(Color fill, Color border, int width, int radius, int horizontal = 0, int vertical = 0)
++    {
++        var box = new StyleBoxFlat
++        {
++            BgColor = fill, BorderColor = border,
++            ContentMarginLeft = horizontal, ContentMarginRight = horizontal,
++            ContentMarginTop = vertical, ContentMarginBottom = vertical,
++        };
++        box.SetBorderWidthAll(width);
++        box.SetCornerRadiusAll(radius);
++        return box;
++    }
++
++    public static Theme Build(Font font, Func<int, int> px)
++    {
++        var theme = new Theme { DefaultFont = font, DefaultFontSize = px(17) };
++        int line = px(1), radius = px(8);
++
++        theme.SetColor("font_color", "Label", Text);
++        LabelStyle(Dim, DimText, 14);
++        LabelStyle(Heading, Text, 24);
++        LabelStyle(Badge, Accent, 14);
++
++        ButtonStyle("Button", Raised, Border, Text);
++        Variation(Primary, new Color("3d5fb8"), new Color("5b7fdc"), Colors.White);
++        Variation(Danger, new Color("3a2229"), new Color("7a3b48"), new Color("ffb3bd"));
++        Variation(Card, Surface, Border, Text);
++        Variation(Segment, Raised, Border, Text);
++        theme.SetFontSize("font_size", Segment, px(15));
++        foreach (string state in new[] { "normal", "hover", "disabled" })
++            ((StyleBoxFlat)theme.GetStylebox(state, Segment)).SetContentMarginAll(px(6));
++        foreach (string state in new[] { "pressed", "hover_pressed" })
++        {
++            theme.SetStylebox(state, Card, Box(new Color("26345c"), Accent, px(2), radius));
++            theme.SetStylebox(state, Segment, Box(new Color("26345c"), Accent, line, radius, px(6), px(6)));
++        }
++
++        var panel = Box(Surface, Border, line, px(14), px(24), px(20));
++        panel.ShadowColor = new Color(0, 0, 0, 0.45f);
++        panel.ShadowSize = px(16);
++        theme.SetStylebox("panel", "PanelContainer", panel);
++        theme.SetTypeVariation(Pane, "PanelContainer");
++        theme.SetStylebox("panel", Pane, Box(Surface, Border, line, px(12), px(16), px(14)));
++
++        theme.SetStylebox("normal", "LineEdit", Box(Background, Border, line, radius, px(12), px(10)));
++        theme.SetStylebox("focus", "LineEdit", Box(Colors.Transparent, Accent, px(2), radius));
++        theme.SetColor("font_color", "LineEdit", Text);
++        theme.SetStylebox("background", "ProgressBar", Box(Background, Border, line, px(6)));
++        theme.SetStylebox("fill", "ProgressBar", Box(new Color("5b7fdc"), Colors.Transparent, 0, px(6)));
++        theme.SetFontSize("font_size", "ProgressBar", px(13));
++        theme.SetStylebox("scroll", "VScrollBar", Box(Colors.Transparent, Colors.Transparent, 0, px(3), px(3)));
++        foreach (string state in new[] { "grabber", "grabber_highlight", "grabber_pressed" })
++            theme.SetStylebox(state, "VScrollBar", Box(Border, Border, 0, px(3), px(3)));
++        theme.SetConstant("separation", "VBoxContainer", px(8));
++        theme.SetConstant("separation", "HBoxContainer", px(10));
++        return theme;
++
++        void LabelStyle(string name, Color color, int size)
++        {
++            theme.SetTypeVariation(name, "Label");
++            theme.SetColor("font_color", name, color);
++            theme.SetFontSize("font_size", name, px(size));
++        }
++
++        void Variation(string name, Color fill, Color border, Color text)
++        {
++            theme.SetTypeVariation(name, "Button");
++            ButtonStyle(name, fill, border, text);
++        }
++
++        void ButtonStyle(string name, Color fill, Color border, Color text)
++        {
++            StyleBoxFlat Style(Color color) => Box(color, border, line, radius, px(16), px(8));
++            theme.SetStylebox("normal", name, Style(fill));
++            theme.SetStylebox("hover", name, Style(fill.Lightened(0.06f)));
++            theme.SetStylebox("pressed", name, Style(fill.Darkened(0.25f)));
++            theme.SetStylebox("hover_pressed", name, Style(fill.Darkened(0.25f)));
++            theme.SetStylebox("disabled", name, Box(fill with { A = 0.4f }, border with { A = 0.4f }, line, radius, px(16), px(8)));
++            theme.SetStylebox("focus", name, Box(Colors.Transparent, Accent, px(2), radius));
++            foreach (string state in new[] { "font_color", "font_hover_color", "font_pressed_color",
++                                             "font_hover_pressed_color", "font_focus_color" })
++                theme.SetColor(state, name, text);
++            theme.SetColor("font_disabled_color", name, DimText with { A = 0.5f });
++        }
++    }
++}
+diff --git a/android/godot/addons/ome_saf/export_plugin.gd b/android/godot/addons/ome_saf/export_plugin.gd
+index ac15617c7651ea36593ec051db791f2a66f3e568..7fa95a9e32415ebc4f90dd3f31a76baaf06afa17 100644
+--- a/android/godot/addons/ome_saf/export_plugin.gd
++++ b/android/godot/addons/ome_saf/export_plugin.gd
+@@ -21,4 +21,4 @@ class SafExport extends EditorExportPlugin:
+ 	func _get_android_libraries(_platform: EditorExportPlatform, debug: bool) -> PackedStringArray:
+ 		if debug:
+ 			return PackedStringArray(["ome_saf/saf-debug.aar"])
+-		return PackedStringArray(["ome_saf/saf-release.aar"])
++		return PackedStringArray()
+diff --git a/android/hosting/AndroidGameLaunch.cs b/android/hosting/AndroidGameLaunch.cs
+index 878f6145b37e13a9efc71380069f4e15ae1a9e8f..4d0af991abad3b9015eba1684457384a5f362480 100644
+--- a/android/hosting/AndroidGameLaunch.cs
++++ b/android/hosting/AndroidGameLaunch.cs
+@@ -2,11 +2,12 @@ using System.Text.Json;
+ using System.Text.Json.Serialization;
+ using Ome.Engine.Profiles;
+ using Ome.Engine.Sys4;
++using static Ome.Android.Hosting.AndroidUiText;
+ 
+ namespace Ome.Engine.Hosting;
+ 
+ public sealed record AndroidLaunchConfig(string? GameRoot = null, bool NoMods = true, string? Language = null,
+-                                         string? ChineseText = null, bool TouchControls = true, bool TynHost = false)
++                                         string? ChineseText = null)
+ {
+     /// <summary><see cref="ChineseText"/> values: read script text as GBK without looking for a translation, or
+     /// never. Without either, the install's scripts decide.</summary>
+@@ -15,11 +16,11 @@ public sealed record AndroidLaunchConfig(string? GameRoot = null, bool NoMods =
+     public static AndroidLaunchConfig Parse(string json)
+     {
+         var config = JsonSerializer.Deserialize(json, AndroidLaunchJsonContext.Default.AndroidLaunchConfig)
+-            ?? throw new JsonException("Expected an Android launch configuration object.");
++            ?? throw new JsonException(T("Expected an Android launch configuration object.", "应为 Android 启动配置对象。"));
+         if (config.GameRoot != null && string.IsNullOrWhiteSpace(config.GameRoot))
+-            throw new JsonException("gameRoot must be a nonempty directory path.");
++            throw new JsonException(T("gameRoot must be a nonempty directory path.", "gameRoot 必须是非空目录路径。"));
+         if (config.ChineseText is not (null or "auto" or ChineseOn or ChineseOff))
+-            throw new JsonException("chineseText must be \"auto\", \"on\" or \"off\".");
++            throw new JsonException(T("chineseText must be \"auto\", \"on\" or \"off\".", "chineseText 只能是 \"auto\"、\"on\" 或 \"off\"。"));
+         return config;
+     }
+ }
+@@ -41,11 +42,15 @@ public sealed class UnsupportedGameException(GameCatalogIdentity identity) : IOE
+         string[] sameRevision = profiles
+             .Where(profile => profile.CatalogIdentities.Any(known => known.CatalogRevision == identity.CatalogRevision))
+             .Select(profile => profile.Id).ToArray();
+-        return $"检测到 AGE/SYS4 游戏，但引擎尚未登记：{identity.CatalogRevision} / {identity.Title}。"
++        string same = string.Join(T(", ", "、"), sameRevision);
++        string registered = string.Join(T(", ", "、"), profiles.Select(profile => profile.Id));
++        return T($"This AGE/SYS4 game is not registered in the engine: {identity.CatalogRevision} / {identity.Title}. ",
++                 $"检测到 AGE/SYS4 游戏，但引擎尚未登记：{identity.CatalogRevision} / {identity.Title}。")
+                + (sameRevision.Length == 0
+-                   ? "引擎中没有相同目录版本的作品。"
+-                   : $"目录版本相同的已登记作品：{string.Join("、", sameRevision)}（标题不同，不会自动按它运行）。")
+-               + $"已登记：{string.Join("、", profiles.Select(profile => profile.Id))}。";
++                   ? T("No registered game has this catalog revision. ", "引擎中没有相同目录版本的作品。")
++                   : T($"Registered with the same catalog revision: {same} (the titles differ, so it does not run as one). ",
++                       $"目录版本相同的已登记作品：{same}（标题不同，不会自动按它运行）。"))
++               + T($"Registered: {registered}.", $"已登记：{registered}。");
+     }
+ }
+ 
+@@ -209,19 +214,26 @@ public static class AndroidGameLaunch
+                     throw new UnsupportedGameException(identity);
+                 string bootScript = GameProfileSelection.Resolve(args, identity).Profile.NaturalBootScript;
+                 if (catalog.ResolveName(bootScript) is not { Size: > 0 })
+-                    throw new FileNotFoundException($"SYS4INI.BIN has no {bootScript} payload.");
++                    throw new FileNotFoundException(T($"SYS4INI.BIN has no {bootScript} payload.", $"SYS4INI.BIN 中没有 {bootScript} 的内容。"));
+ 
+                 ValidateArchives(root, catalog.Files, cancellation);
+                 foreach (Sys4AssetCatalog append in catalog.AppendPacks.Values)
+                     ValidateArchives(root, append.Files, cancellation);
+-                report(root, "Catalog and referenced archives are readable.");
++                report(root, T("Catalog and referenced archives are readable.", "目录索引和引用的封包均可读取。"));
+                 return new AndroidGameInstall(root, catalogPath, args, catalog);
+             }
+             catch (Exception error) when (error is IOException or UnauthorizedAccessException
+                                            or InvalidDataException or ArgumentException or OverflowException)
+             {
+                 if (error is UnsupportedGameException unknown) unsupported?.Invoke(unknown);
+-                report(candidate, error.Message);
++                report(candidate, error switch
++                {
++                    DirectoryNotFoundException => T("The folder does not exist.", "目录不存在。"),
++                    FileNotFoundException { FileName: { } name }
++                        when Path.GetFileName(name).Equals(InstallFileNames.CatalogName, StringComparison.OrdinalIgnoreCase)
++                        => T("SYS4INI.BIN is missing.", "缺少 SYS4INI.BIN。"),
++                    _ => error.Message,
++                });
+             }
+         }
+         return null;
+@@ -297,7 +309,7 @@ public static class AndroidGameLaunch
+             .Where(directory => Path.GetFileName(directory).Equals(name, StringComparison.OrdinalIgnoreCase))
+             .ToArray();
+         if (matches.Length > 1)
+-            throw new InvalidDataException($"{path}: multiple directories match this name ignoring case.");
++            throw new InvalidDataException(T($"{path}: multiple directories match this name ignoring case.", $"{path}：有多个仅大小写不同的同名目录。"));
+         return matches.FirstOrDefault();
+     }
+ 
+@@ -325,15 +337,15 @@ public static class AndroidGameLaunch
+                 if (length >= 0 && entry.Offset >= 0 && entry.Offset <= length && entry.Size <= length - entry.Offset)
+                     continue;
+                 if (CanReadLooseFile(root, entry.Name)) continue;
+-                string archiveName = string.IsNullOrWhiteSpace(archive.Key) ? "<unnamed archive>" : archive.Key;
+-                string message = $"{archiveName} (required by {entry.Name})";
++                string archiveName = string.IsNullOrWhiteSpace(archive.Key) ? T("<unnamed archive>", "<未命名封包>") : archive.Key;
++                string message = T($"{archiveName} (required by {entry.Name})", $"{archiveName}（{entry.Name} 需要）");
+                 if (openError is FileNotFoundException missing)
+-                    throw new FileNotFoundException($"{message}: file is missing", missing.FileName, missing);
++                    throw new FileNotFoundException(T($"{message}: file is missing", $"{message}：文件缺失"), missing.FileName, missing);
+                 if (openError is UnauthorizedAccessException denied)
+-                    throw new UnauthorizedAccessException($"{message}: permission denied. {denied.Message}", denied);
++                    throw new UnauthorizedAccessException(T($"{message}: permission denied. {denied.Message}", $"{message}：没有访问权限。{denied.Message}"), denied);
+                 if (openError != null)
+                     throw new InvalidDataException($"{message}: {openError.Message}", openError);
+-                throw new InvalidDataException($"{message}: indexed range {entry.Offset}+{entry.Size} exceeds {length} bytes");
++                throw new InvalidDataException(T($"{message}: indexed range {entry.Offset}+{entry.Size} exceeds {length} bytes", $"{message}：索引范围 {entry.Offset}+{entry.Size} 超出文件长度 {length} 字节"));
+             }
+         }
+     }
+@@ -355,7 +367,7 @@ public static class AndroidGameLaunch
+     {
+         if (string.IsNullOrWhiteSpace(name) || name is "." or ".." || Path.IsPathRooted(name)
+             || name.AsSpan().IndexOfAny('/', '\\') >= 0)
+-            throw new InvalidDataException($"Invalid install filename '{name}'.");
++            throw new InvalidDataException(T($"Invalid install filename '{name}'.", $"安装文件名“{name}”无效。"));
+ 
+         path = Path.Combine(root, name);
+         try
+diff --git a/android/hosting/AndroidGameLibrary.cs b/android/hosting/AndroidGameLibrary.cs
+index 83b73144a23d7da29d76efd35c1fe1a6e0c42880..8290f74860d872b479064e06f075303629fb7d2b 100644
+--- a/android/hosting/AndroidGameLibrary.cs
++++ b/android/hosting/AndroidGameLibrary.cs
+@@ -2,9 +2,14 @@ using System.Text;
+ using Ome.Engine.Hosting;
+ using Ome.Engine.Profiles;
+ using Ome.Engine.Sys4;
++using static Ome.Android.Hosting.AndroidUiText;
+ 
+ namespace Ome.Android.Hosting;
+ 
++/// <summary>How a game's script text is read. Auto looks for a translation in another encoding than the game's own.
++/// </summary>
++public enum AndroidTextEncoding { Auto, ShiftJis, Gbk }
++
+ public sealed record AndroidLibraryGame(string Id, string Title, string Root, bool Managed);
+ public sealed record AndroidUnsupportedGame(string Root, string CatalogRevision, string Title, string Reason);
+ public sealed record AndroidLibrarySnapshot(IReadOnlyList<AndroidLibraryGame> Games, AndroidLibraryGame? Active,
+@@ -44,9 +49,9 @@ public sealed class AndroidGameLibrary
+     public static void CheckFreeSpace(long availableBytes, long requiredBytes = 0)
+     {
+         ArgumentOutOfRangeException.ThrowIfNegative(requiredBytes);
+-        if (availableBytes < 0) throw new IOException("无法读取应用存储的可用空间。");
++        if (availableBytes < 0) throw new IOException(T("The free space of app storage could not be read.", "无法读取应用存储的可用空间。"));
+         if (availableBytes < ReserveBytes || requiredBytes > availableBytes - ReserveBytes)
+-            throw new IOException("应用存储空间不足，需预留 16 MiB。");
++            throw new IOException(T("App storage is low. 16 MiB must stay free.", "应用存储空间不足，需预留 16 MiB。"));
+     }
+ 
+     // Call once at application startup before handing any staging path to the native singleton.
+@@ -118,7 +123,7 @@ public sealed class AndroidGameLibrary
+             AndroidLibraryGame? active = activeId == null ? null
+                 : games.FirstOrDefault(game => game.Id == activeId && game.Root == activeRoot)
+                   ?? games.FirstOrDefault(game => game.Id == activeId);
+-            if (activeId != null && active == null) warnings.Add($"无法读取当前游戏 {activeId}。");
++            if (activeId != null && active == null) warnings.Add(T($"The current game {activeId} could not be read.", $"无法读取当前游戏 {activeId}。"));
+             return new AndroidLibrarySnapshot(games, active, warnings)
+             {
+                 Unsupported = unsupported.Values.OrderBy(game => game.Root, StringComparer.Ordinal).ToArray(),
+@@ -131,7 +136,7 @@ public sealed class AndroidGameLibrary
+                 {
+                     var game = Validate(root, expectedId != null, cancellation);
+                     if (expectedId != null && game.Id != expectedId)
+-                        throw new InvalidDataException($"安装目录 {expectedId} 的目录标识为 {game.Id}。");
++                        throw new InvalidDataException(T($"The install folder {expectedId} holds {game.Id}.", $"安装目录 {expectedId} 的目录标识为 {game.Id}。"));
+                     entries.TryAdd(expectedId ?? Fingerprint(game.Root), game);
+                 }
+                 catch (UnsupportedGameException error)
+@@ -175,33 +180,41 @@ public sealed class AndroidGameLibrary
+         lock (_gate)
+         {
+             var game = Rescan(cancellation).Games.FirstOrDefault(wanted)
+-                ?? throw new InvalidDataException($"未找到可用安装 {id}。");
++                ?? throw new InvalidDataException(T($"No usable install of {id} was found.", $"未找到可用安装 {id}。"));
+             cancellation.ThrowIfCancellationRequested();
+             WriteActive(game);
+             return game;
+         }
+     }
+ 
+-    /// <summary>Whether the player asked for this game's text as the scripts decode, without reading GBK Chinese.
+-    /// </summary>
+-    public bool UsesOriginalText(string id) => IsGameId(id) && File.Exists(OriginalTextMarker(id));
++    /// <summary>The encoding the player chose for this game's script text.</summary>
++    public AndroidTextEncoding TextEncoding(string id)
++    {
++        if (!IsGameId(id)) return AndroidTextEncoding.Auto;
++        try
++        {
++            string saved = File.ReadAllText(TextEncodingFile(id)).Trim();
++            return Enum.GetValues<AndroidTextEncoding>().FirstOrDefault(encoding => encoding.ToString() == saved);
++        }
++        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
++        {
++            return AndroidTextEncoding.Auto;
++        }
++    }
+ 
+-    public void SetOriginalText(string id, bool original)
++    public void SetTextEncoding(string id, AndroidTextEncoding encoding)
+     {
+-        if (!IsGameId(id)) throw new ArgumentException("游戏 ID 无效。", nameof(id));
++        if (!IsGameId(id)) throw new ArgumentException(T("The game ID is invalid.", "游戏 ID 无效。"), nameof(id));
+         lock (_gate)
+         {
+-            if (original)
+-            {
+-                Directory.CreateDirectory(GamesDirectory);
+-                RequirePlainDirectory(GamesDirectory);
+-                File.WriteAllText(OriginalTextMarker(id), "");
+-            }
+-            else File.Delete(OriginalTextMarker(id));
++            Directory.CreateDirectory(GamesDirectory);
++            RequirePlainDirectory(GamesDirectory);
++            if (encoding == AndroidTextEncoding.Auto) File.Delete(TextEncodingFile(id));
++            else File.WriteAllText(TextEncodingFile(id), encoding.ToString());
+         }
+     }
+ 
+-    private string OriginalTextMarker(string id) => Path.Combine(GamesDirectory, $".original-text-{id}");
++    private string TextEncodingFile(string id) => Path.Combine(GamesDirectory, $".text-encoding-{id}");
+ 
+     public AndroidLibraryGame CommitImport(string stagingPath, CancellationToken cancellation = default)
+     {
+@@ -212,7 +225,8 @@ public sealed class AndroidGameLibrary
+             var game = Validate(stage, managed: true, cancellation);
+             string destination = Path.Combine(GamesDirectory, game.Id);
+             if (Path.Exists(destination))
+-                throw new IOException($"{game.Id} 已安装。请先选择现有安装，或移除后重新导入。");
++                throw new IOException(T(
++                    $"{game.Id} is already installed. Select it, or remove it before importing again.", $"{game.Id} 已安装。请先选择现有安装，或移除后重新导入。"));
+             cancellation.ThrowIfCancellationRequested();
+             Directory.Move(stage, destination);
+             try
+@@ -224,7 +238,7 @@ public sealed class AndroidGameLibrary
+                 try { Directory.Move(destination, stage); }
+                 catch (Exception rollback) when (IsFileError(rollback))
+                 {
+-                    throw new IOException($"无法回收 {destination}，下次重扫可检查该安装。",
++                    throw new IOException(T($"{destination} could not be rolled back. Rescan to check that install.", $"无法回收 {destination}，下次重扫可检查该安装。"),
+                                           new AggregateException(error, rollback));
+                 }
+                 throw;
+@@ -241,7 +255,7 @@ public sealed class AndroidGameLibrary
+     // The host must stop any running session using this installation before calling Remove.
+     public string? Remove(string id)
+     {
+-        if (!IsGameId(id)) throw new ArgumentException("游戏 ID 无效。", nameof(id));
++        if (!IsGameId(id)) throw new ArgumentException(T("The game ID is invalid.", "游戏 ID 无效。"), nameof(id));
+         lock (_gate)
+         {
+             string target = Path.Combine(GamesDirectory, id);
+@@ -264,7 +278,7 @@ public sealed class AndroidGameLibrary
+                 throw;
+             }
+             try { DeleteStagingPath(tombstone); }
+-            catch (Exception error) when (IsFileError(error)) { return $"安装已移除，暂存清理将在下次启动重试。{error.Message}"; }
++            catch (Exception error) when (IsFileError(error)) { return T($"The install was removed. Cleanup will be retried at the next start. {error.Message}", $"安装已移除，暂存清理将在下次启动重试。{error.Message}"); }
+             return null;
+         }
+     }
+@@ -279,11 +293,11 @@ public sealed class AndroidGameLibrary
+                                                    (_, status) => reason = status, cancellation,
+                                                    error => unknown = error);
+         if (install == null)
+-            throw (Exception?)unknown ?? new InvalidDataException(reason ?? "未找到有效的 SYS4INI.BIN。");
++            throw (Exception?)unknown ?? new InvalidDataException(reason ?? T("No valid SYS4INI.BIN was found.", "未找到有效的 SYS4INI.BIN。"));
+         var identity = new GameCatalogIdentity(install.Catalog.Magic, install.Catalog.Title);
+         var selected = GameProfileSelection.Resolve(install.Arguments, identity);
+         if (!selected.IdentityMatched || !IsGameId(selected.Profile.Id))
+-            throw new InvalidDataException("游戏目录的标识无效。");
++            throw new InvalidDataException(T("The game folder has an invalid identity.", "游戏目录的标识无效。"));
+         return new AndroidLibraryGame(selected.Profile.Id, install.Catalog.Title, install.Root, managed);
+     }
+ 
+@@ -292,7 +306,7 @@ public sealed class AndroidGameLibrary
+     {
+         if (!File.Exists(_selection)) return (null, null);
+         string[] lines = File.ReadAllText(_selection).Split('\n', StringSplitOptions.TrimEntries);
+-        if (!IsGameId(lines[0])) throw new InvalidDataException("游戏库的活动游戏记录无效。");
++        if (!IsGameId(lines[0])) throw new InvalidDataException(T("The library's record of the current game is invalid.", "游戏库的活动游戏记录无效。"));
+         return (lines[0], lines.Length > 1 && lines[1].Length > 0 ? lines[1] : null);
+     }
+ 
+@@ -322,7 +336,7 @@ public sealed class AndroidGameLibrary
+         string full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+         var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+         if (!string.Equals(Path.GetDirectoryName(full), _incoming, comparison) || !IsOperationName(Path.GetFileName(full)))
+-            throw new ArgumentException("暂存路径不属于游戏库。", nameof(path));
++            throw new ArgumentException(T("The staging path is outside the library.", "暂存路径不属于游戏库。"), nameof(path));
+         return full;
+     }
+ 
+@@ -337,7 +351,7 @@ public sealed class AndroidGameLibrary
+     private static void RequirePlainDirectory(string path)
+     {
+         if ((File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
+-            throw new IOException($"目录不可用或为链接：{path}");
++            throw new IOException(T($"The folder is unavailable or is a link: {path}", $"目录不可用或为链接：{path}"));
+     }
+ 
+     private static bool IsOperationName(string text) => text.Length == 32 && Guid.TryParseExact(text, "N", out _);
+diff --git a/android/hosting/AndroidSaveArchive.cs b/android/hosting/AndroidSaveArchive.cs
+index b5f4a26795ae7c5919f2667bc8428970a7685ec1..6f6db946a1bd92d43aa3bfe4d93dbc2d42605ff4 100644
+--- a/android/hosting/AndroidSaveArchive.cs
++++ b/android/hosting/AndroidSaveArchive.cs
+@@ -2,6 +2,7 @@ using System.Globalization;
+ using System.IO.Compression;
+ using System.Security.Cryptography;
+ using System.Text;
++using static Ome.Android.Hosting.AndroidUiText;
+ 
+ namespace Ome.Android.Hosting;
+ 
+@@ -19,7 +20,7 @@ public static class AndroidSaveArchive
+     {
+         ArgumentException.ThrowIfNullOrWhiteSpace(gameId);
+         if (gameId.Length > 64 || !gameId.All(c => c is >= 'a' and <= 'z' or >= '0' and <= '9' or '-' or '_'))
+-            throw new ArgumentException("游戏 ID 无效。", nameof(gameId));
++            throw new ArgumentException(T("The game ID is invalid.", "游戏 ID 无效。"), nameof(gameId));
+         string manifest = Path.Combine(checkpoint, ManifestName);
+         using var manifestStream = File.OpenRead(manifest);
+         var entries = ReadManifest(manifestStream, manifestStream.Length);
+@@ -40,7 +41,7 @@ public static class AndroidSaveArchive
+                 VerifyPayload(source, source.Length, record, name, cancellation, to);
+             }
+         }
+-        if (output.Length > MaxBytes) throw new InvalidDataException("存档 ZIP 超过 1 GiB。");
++        if (output.Length > MaxBytes) throw new InvalidDataException(T("The save ZIP exceeds 1 GiB.", "存档 ZIP 超过 1 GiB。"));
+         output.Flush(flushToDisk: true);
+     }
+ 
+@@ -54,31 +55,31 @@ public static class AndroidSaveArchive
+                                       string? expectedGame = null, string? staging = null)
+     {
+         using var file = File.OpenRead(archivePath);
+-        if (file.Length > MaxBytes) throw new InvalidDataException("存档 ZIP 超过 1 GiB。");
++        if (file.Length > MaxBytes) throw new InvalidDataException(T("The save ZIP exceeds 1 GiB.", "存档 ZIP 超过 1 GiB。"));
+         using var zip = new ZipArchive(file, ZipArchiveMode.Read);
+         var members = new Dictionary<string, ZipArchiveEntry>(StringComparer.Ordinal);
+         foreach (var entry in zip.Entries)
+         {
+             cancellation.ThrowIfCancellationRequested();
+-            if (!members.TryAdd(entry.FullName, entry)) throw new InvalidDataException("存档 ZIP 包含重复条目。");
++            if (!members.TryAdd(entry.FullName, entry)) throw new InvalidDataException(T("The save ZIP has duplicate entries.", "存档 ZIP 包含重复条目。"));
+         }
+         if (!members.Remove(ManifestName, out var manifest) || !members.Remove(GameName, out var identity))
+-            throw new InvalidDataException("存档 ZIP 缺少清单或游戏标识。");
++            throw new InvalidDataException(T("The save ZIP has no manifest or game ID.", "存档 ZIP 缺少清单或游戏标识。"));
+         using var manifestStream = ReadSmallEntry(manifest, MaxManifestBytes);
+         var entries = ReadManifest(manifestStream, manifest.Length);
+-        if (entries.Count != members.Count) throw new InvalidDataException("存档内容与清单不一致。");
++        if (entries.Count != members.Count) throw new InvalidDataException(T("The saves do not match the manifest.", "存档内容与清单不一致。"));
+         using var gameStream = ReadSmallEntry(identity, 80);
+         using var game = new StreamReader(gameStream, Encoding.UTF8);
+         string gameId = game.ReadToEnd().Trim();
+         if (gameId.Length is <= 0 or > 64 || !gameId.All(c => c is >= 'a' and <= 'z' or >= '0' and <= '9' or '-' or '_'))
+-            throw new InvalidDataException("存档游戏标识无效。");
++            throw new InvalidDataException(T("The save ZIP has an invalid game ID.", "存档游戏标识无效。"));
+         if (expectedGame != null && gameId != expectedGame)
+-            throw new InvalidDataException($"此备份属于 {gameId}，当前游戏为 {expectedGame}。");
++            throw new InvalidDataException(T($"This backup is for {gameId}. The current game is {expectedGame}.", $"此备份属于 {gameId}，当前游戏为 {expectedGame}。"));
+         var verified = new StringBuilder().Append(Header).Append('\n');
+         foreach (var (name, record) in entries)
+         {
+             if (!members.TryGetValue(name, out var entry))
+-                throw new InvalidDataException($"存档缺少 {name}。");
++                throw new InvalidDataException(T($"The save ZIP is missing {name}.", $"存档缺少 {name}。"));
+             using var source = entry.Open();
+             using FileStream? target = staging == null ? null
+                 : new FileStream(Path.Combine(staging, name), FileMode.CreateNew, FileAccess.Write, FileShare.None);
+@@ -95,19 +96,19 @@ public static class AndroidSaveArchive
+     private static MemoryStream ReadSmallEntry(ZipArchiveEntry entry, int limit)
+     {
+         if (entry.Length <= 0 || entry.Length > limit)
+-            throw new InvalidDataException($"存档 ZIP 条目大小无效：{entry.FullName}。");
++            throw new InvalidDataException(T($"A save ZIP entry has an invalid size: {entry.FullName}.", $"存档 ZIP 条目大小无效：{entry.FullName}。"));
+         byte[] bytes = new byte[checked((int)entry.Length)];
+         using var input = entry.Open();
+         input.ReadExactly(bytes);
+-        if (input.ReadByte() != -1) throw new InvalidDataException($"存档 ZIP 条目长度不符：{entry.FullName}。");
++        if (input.ReadByte() != -1) throw new InvalidDataException(T($"A save ZIP entry has the wrong length: {entry.FullName}.", $"存档 ZIP 条目长度不符：{entry.FullName}。"));
+         return new MemoryStream(bytes, writable: false);
+     }
+ 
+     private static Dictionary<string, SaveEntry> ReadManifest(Stream stream, long length)
+     {
+-        if (length is <= 0 or > MaxManifestBytes) throw new InvalidDataException("存档清单大小无效。");
++        if (length is <= 0 or > MaxManifestBytes) throw new InvalidDataException(T("The save manifest has an invalid size.", "存档清单大小无效。"));
+         using var reader = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
+-        if (reader.ReadLine() != Header) throw new InvalidDataException("存档清单版本不受支持。");
++        if (reader.ReadLine() != Header) throw new InvalidDataException(T("The save manifest version is not supported.", "存档清单版本不受支持。"));
+         var entries = new Dictionary<string, SaveEntry>(StringComparer.OrdinalIgnoreCase);
+         long total = 0;
+         while (reader.ReadLine() is { } row)
+@@ -117,17 +118,17 @@ public static class AndroidSaveArchive
+                 || !long.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out long bytes)
+                 || bytes > MaxBytes - total || !AndroidSaveRecovery.IsCapturedFileName(parts[2])
+                 || !entries.TryAdd(parts[2], new SaveEntry(bytes, parts[0])))
+-                throw new InvalidDataException("存档清单存在无效或重复条目。");
++                throw new InvalidDataException(T("The save manifest has invalid or duplicate entries.", "存档清单存在无效或重复条目。"));
+             total += bytes;
+         }
+-        if (entries.Count == 0) throw new InvalidDataException("存档清单没有文件。");
++        if (entries.Count == 0) throw new InvalidDataException(T("The save manifest lists no files.", "存档清单没有文件。"));
+         return entries;
+     }
+ 
+     private static void VerifyPayload(Stream source, long length, SaveEntry record, string name,
+                                       CancellationToken cancellation, Stream? destination = null)
+     {
+-        if (length != record.Length) throw new InvalidDataException($"{name} 与清单中的长度不符。");
++        if (length != record.Length) throw new InvalidDataException(T($"The length of {name} does not match the manifest.", $"{name} 与清单中的长度不符。"));
+         byte[] buffer = new byte[64 * 1024];
+         long remaining = length;
+         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+@@ -135,14 +136,14 @@ public static class AndroidSaveArchive
+         while ((count = source.Read(buffer)) != 0)
+         {
+             cancellation.ThrowIfCancellationRequested();
+-            if (count > remaining) throw new InvalidDataException($"{name} 的流长度超出清单。");
++            if (count > remaining) throw new InvalidDataException(T($"{name} is longer than the manifest says.", $"{name} 的流长度超出清单。"));
+             remaining -= count;
+             hash.AppendData(buffer, 0, count);
+             destination?.Write(buffer, 0, count);
+         }
+         if (remaining != 0 || !record.Hash.Equals(Convert.ToHexString(hash.GetHashAndReset()),
+                                                    StringComparison.OrdinalIgnoreCase))
+-            throw new InvalidDataException($"{name} 的内容校验失败。");
++            throw new InvalidDataException(T($"The contents of {name} failed verification.", $"{name} 的内容校验失败。"));
+     }
+ 
+     private sealed record SaveEntry(long Length, string Hash);
+diff --git a/android/hosting/AndroidSaveRecovery.Archive.cs b/android/hosting/AndroidSaveRecovery.Archive.cs
+index bb41af68f984c0ee03e1e11ec57632a5f1cc0551..7147b9b33bbc35f07dec8179e5e1c3aca13abd67 100644
+--- a/android/hosting/AndroidSaveRecovery.Archive.cs
++++ b/android/hosting/AndroidSaveRecovery.Archive.cs
+@@ -1,3 +1,5 @@
++using static Ome.Android.Hosting.AndroidUiText;
++
+ namespace Ome.Android.Hosting;
+ 
+ internal sealed partial class AndroidSaveRecovery
+@@ -9,7 +11,7 @@ internal sealed partial class AndroidSaveRecovery
+     // published on the save volume as a replayable transaction before touching the live save set.
+     internal void RestoreArchive(string archivePath, string gameId)
+     {
+-        if (HasPendingArchiveRestore) throw new IOException("上一次存档恢复尚未完成。");
++        if (HasPendingArchiveRestore) throw new IOException(T("The previous save restore has not finished.", "上一次存档恢复尚未完成。"));
+         string staging = Path.Combine(_stagingRoot, NewVersionName());
+         Directory.CreateDirectory(staging);
+         try
+@@ -49,7 +51,7 @@ internal sealed partial class AndroidSaveRecovery
+             RestoreArchiveFile(snapshot, data);
+         }
+         if (CaptureCheckpoint(requireReadableFiles: true) == null)
+-            throw new IOException("无法为恢复后的存档建立检查点。");
++            throw new IOException(T("No checkpoint could be made of the restored saves.", "无法为恢复后的存档建立检查点。"));
+ 
+         // Retire the transaction with a rename. A kill during cleanup can only leave ordinary staging files.
+         string completed = Path.Combine(_stagingRoot, NewVersionName());
+@@ -60,10 +62,10 @@ internal sealed partial class AndroidSaveRecovery
+ 
+     private Snapshot ReadArchiveSnapshot(string directory)
+     {
+-        var manifest = ReadManifest(directory) ?? throw new InvalidDataException("存档恢复清单无效。");
++        var manifest = ReadManifest(directory) ?? throw new InvalidDataException(T("The save restore manifest is invalid.", "存档恢复清单无效。"));
+         var snapshot = new Snapshot(Path.GetFileName(directory), directory, manifest);
+         if (!ValidateSnapshot(snapshot, requireNumberedPayload: true) || manifest.Keys.All(IsNumberedCompanion))
+-            throw new InvalidDataException("存档备份损坏，或无法由当前游戏读取。");
++            throw new InvalidDataException(T("The backup is damaged, or the current game cannot read it.", "存档备份损坏，或无法由当前游戏读取。"));
+         return snapshot;
+     }
+ 
+@@ -85,7 +87,7 @@ internal sealed partial class AndroidSaveRecovery
+         try
+         {
+             if ((File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+-                throw new IOException($"无法安全替换存档路径 {path}。");
++                throw new IOException(T($"The save path {path} cannot be replaced safely.", $"无法安全替换存档路径 {path}。"));
+         }
+         catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
+     }
+@@ -94,7 +96,7 @@ internal sealed partial class AndroidSaveRecovery
+     {
+         byte[] bytes = File.ReadAllBytes(Path.Combine(snapshot.Directory, name));
+         if (!MatchesManifest(bytes, snapshot.Manifest[name]))
+-            throw new InvalidDataException($"存档备份在恢复期间发生变化：{name}。");
++            throw new InvalidDataException(T($"The backup changed during the restore: {name}.", $"存档备份在恢复期间发生变化：{name}。"));
+         WriteReplacing(Path.Combine(_directory, name), bytes);
+     }
+ 
+diff --git a/android/hosting/AndroidStageLayout.cs b/android/hosting/AndroidStageLayout.cs
+index aa8669e1e1bb475e615135f9489f357d32930014..0638726ea56c5e735028fece2c287f7bb594010f 100644
+--- a/android/hosting/AndroidStageLayout.cs
++++ b/android/hosting/AndroidStageLayout.cs
+@@ -28,7 +28,7 @@ internal static class AndroidStageLayout
+         if (count <= 0 || canvas.Width <= 0) return [];
+         double margin = Math.Min(Pixels(8, screenHeight), canvas.X / 4);
+         double width = Math.Max(0, Math.Min(Pixels(92, screenHeight), canvas.X - 2 * margin));
+-        double height = Math.Min(Pixels(54, screenHeight), (screenHeight - (count - 1) * margin) / count);
++        double height = Math.Min(Pixels(68, screenHeight), (screenHeight - (count - 1) * margin) / count);
+         double x = (canvas.X - width) / 2;
+         if (right) x = screenWidth - x - width;
+         double top = (screenHeight - (count * height + (count - 1) * margin)) / 2;
+diff --git a/android/hosting/AndroidUiText.cs b/android/hosting/AndroidUiText.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8e43bd19f7cbcd223f3e2845d8e2e95ff0adc41a
+--- /dev/null
++++ b/android/hosting/AndroidUiText.cs
+@@ -0,0 +1,19 @@
++namespace Ome.Android.Hosting;
++
++internal static class AndroidUiText
++{
++    private static int _chinese;
++
++    internal static bool Chinese => Volatile.Read(ref _chinese) != 0;
++
++    internal static bool IsChinese(string? saved, string? deviceLocale)
++    {
++        string language = (deviceLocale ?? "").Split('-', '_')[0];
++        return saved == "zh-Hans" || (saved != "en" && language.Equals("zh", StringComparison.OrdinalIgnoreCase));
++    }
++
++    internal static void Select(string? saved, string? deviceLocale) =>
++        Volatile.Write(ref _chinese, IsChinese(saved, deviceLocale) ? 1 : 0);
++
++    internal static string T(string english, string chinese) => Chinese ? chinese : english;
++}
+diff --git a/android/native/ffmpeg/build-android.sh b/android/native/ffmpeg/build-android.sh
+old mode 100644
+new mode 100755
+diff --git a/android/plugins/ome-saf/INTEGRATION.md b/android/plugins/ome-saf/INTEGRATION.md
+index 18809a441cec6e88fc20dc858a1ebbea1b71a6ae..a4af1bb01f208974a3721329e8f6f77c4390d036 100644
+--- a/android/plugins/ome-saf/INTEGRATION.md
++++ b/android/plugins/ome-saf/INTEGRATION.md
+@@ -1,6 +1,6 @@
+ # Android SAF and game library
+ 
+-Run `tools/android/Export-Android.ps1` after loading the Android toolchain environment. It builds the debug AAR with the Godot Android template's Gradle wrapper and compiles against that template's `classes.jar`. AARs are cached outside the checkout by plugin source, Godot compile classes and Gradle wrapper version.
++`tools/android/Export-Android.ps1` (see [the build guide](../../README.md)) builds the debug AAR with the Godot Android template's Gradle wrapper and compiles against that template's `classes.jar`. AARs are cached outside the checkout by plugin source, Godot compile classes and Gradle wrapper version.
+ 
+ Godot registers `OmeSaf` as a v2 singleton. The Android game library uses the system picker for game directories and save ZIPs. It copies a selected tree into app storage, verifies the catalog and archive ranges, then publishes the installation and active game. The startup page and in-game shortcut bar both open the library.
+ 
+diff --git a/android/plugins/ome-saf/saf/src/main/java/org/openmaid/saf/OmeSafPlugin.java b/android/plugins/ome-saf/saf/src/main/java/org/openmaid/saf/OmeSafPlugin.java
+index 6d175d8e38f65386d9bf79675b5246e6626114ae..843fbc174d7c6682ae46587c28c8cb551139cd5c 100644
+--- a/android/plugins/ome-saf/saf/src/main/java/org/openmaid/saf/OmeSafPlugin.java
++++ b/android/plugins/ome-saf/saf/src/main/java/org/openmaid/saf/OmeSafPlugin.java
+@@ -55,6 +55,7 @@ public final class OmeSafPlugin extends GodotPlugin {
+     private final Object gate = new Object();
+     private Operation active;
+     private boolean destroyed;
++    private static volatile boolean chineseUi;
+ 
+     public OmeSafPlugin(Godot godot) { super(godot); }
+ 
+@@ -70,6 +71,10 @@ public final class OmeSafPlugin extends GodotPlugin {
+         return signals;
+     }
+ 
++    @UsedByGodot public void setChineseUi(boolean chinese) { chineseUi = chinese; }
++
++    private static String text(String english, String chinese) { return chineseUi ? chinese : english; }
++
+     @UsedByGodot public String getExternalFilesDirectory() {
+         Context context = getContext();
+         File external = context == null ? null : context.getExternalFilesDir(null);
+@@ -149,7 +154,7 @@ public final class OmeSafPlugin extends GodotPlugin {
+         if (op == null) return false;
+         Activity activity = getActivity();
+         if (activity == null) {
+-            fail(op, new IOException("Android activity unavailable."));
++            fail(op, new IOException(text("Android activity unavailable.", "Android 界面不可用。")));
+             return true;
+         }
+         activity.runOnUiThread(() -> {
+@@ -177,13 +182,13 @@ public final class OmeSafPlugin extends GodotPlugin {
+         Uri uri = data.getData();
+         enqueue(op, () -> {
+             if (!ContentResolver.SCHEME_CONTENT.equals(uri.getScheme()))
+-                throw new SecurityException("The picker returned an invalid content URI.");
++                throw new SecurityException(text("The picker returned an invalid content URI.", "系统文件选择器返回了无效地址。"));
+             if (requestCode == TREE_PICKER) {
+                 checkCancelled(op);
+                 ContentResolver resolver = resolver();
+                 if (!DocumentsContract.isTreeUri(uri)
+                     || (data.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION) == 0)
+-                    throw new SecurityException("No readable tree grant.");
++                    throw new SecurityException(text("No readable tree grant.", "没有目录读取授权。"));
+                 boolean alreadyPersisted = hasReadGrant(resolver, uri);
+                 resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                 try {
+@@ -270,7 +275,7 @@ public final class OmeSafPlugin extends GodotPlugin {
+         ContentResolver resolver = resolver();
+         if (!ContentResolver.SCHEME_CONTENT.equals(uri.getScheme())
+             || !DocumentsContract.isTreeUri(uri) || !hasReadGrant(resolver, uri))
+-            throw new SecurityException("The directory grant was revoked. Select the directory again.");
++            throw new SecurityException(text("The directory grant was revoked. Select the directory again.", "目录授权已失效，请重新选择。"));
+         File target = checkedStagingPath(op.path, "games/.incoming", "[a-f0-9]{32}");
+         progress(op, "checking", 0, -1, true);
+         Tree tree = new Tree();
+@@ -281,7 +286,7 @@ public final class OmeSafPlugin extends GodotPlugin {
+         requireSpace(target.getParentFile(), tree.knownBytes);
+ 
+         checkCancelled(op);
+-        if (!target.mkdir()) throw new IOException("Cannot create staging directory.");
++        if (!target.mkdir()) throw new IOException(text("Cannot create staging directory.", "无法创建暂存目录。"));
+         try {
+             File external = target.getParentFile();
+             byte[] buffer = new byte[BUFFER_BYTES];
+@@ -291,7 +296,7 @@ public final class OmeSafPlugin extends GodotPlugin {
+                 checkCancelled(op);
+                 File output = new File(target, entry.relativePath);
+                 if (entry.directory) {
+-                    if (!output.mkdir()) throw new IOException("Cannot create " + entry.relativePath);
++                    if (!output.mkdir()) throw new IOException(text("Cannot create ", "无法创建 ") + entry.relativePath);
+                     continue;
+                 }
+                 Uri document = DocumentsContract.buildDocumentUriUsingTree(uri, entry.documentId);
+@@ -300,7 +305,7 @@ public final class OmeSafPlugin extends GodotPlugin {
+                      FileOutputStream out = new FileOutputStream(output)) {
+                     long fileBytes = transfer(op, input, out, buffer, external, done, total, Long.MAX_VALUE);
+                     if (entry.size >= 0 && fileBytes != entry.size)
+-                        throw new IOException("Source size changed while reading " + entry.relativePath);
++                        throw new IOException(text("Source size changed while reading ", "读取期间源文件大小发生变化：") + entry.relativePath);
+                     out.getFD().sync();
+                     done = Math.addExact(done, fileBytes);
+                 }
+@@ -316,24 +321,24 @@ public final class OmeSafPlugin extends GodotPlugin {
+ 
+     private static void listTree(Operation op, ContentResolver resolver, Uri treeUri, String parentId,
+                                  String prefix, int depth, Tree tree) throws IOException {
+-        if (depth > MAX_DEPTH) throw new IOException("The selected directory is too deeply nested.");
++        if (depth > MAX_DEPTH) throw new IOException(text("The selected directory is too deeply nested.", "所选目录层级过深。"));
+         Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId);
+         List<Entry> directories = new ArrayList<>();
+         Set<String> names = new HashSet<>();
+         checkCancelled(op);
+         try (Cursor rows = resolver.query(children, COLUMNS, null, null, null, op.signal)) {
+-            if (rows == null) throw new IOException("The document provider did not list the selected directory.");
++            if (rows == null) throw new IOException(text("The document provider did not list the selected directory.", "文件提供方未能列出所选目录。"));
+             while (rows.moveToNext()) {
+                 checkCancelled(op);
+                 String id = rows.getString(0);
+                 String name = rows.getString(1);
+                 if (!validName(name) || !names.add(name.toLowerCase(Locale.ROOT)))
+-                    throw new IOException("Invalid or ambiguous document name: " + name);
++                    throw new IOException(text("Invalid or ambiguous document name: ", "文件名无效或重复：") + name);
+                 if (id == null || !tree.ids.add(id) || tree.ids.size() > MAX_DOCUMENTS + 1)
+-                    throw new IOException("Duplicate document ID or too many documents.");
++                    throw new IOException(text("Duplicate document ID or too many documents.", "文件 ID 重复或文件过多。"));
+                 boolean directory = MIME_TYPE_DIR.equals(rows.getString(2));
+                 if (!directory && (rows.getInt(4) & FLAG_VIRTUAL_DOCUMENT) != 0)
+-                    throw new IOException("Virtual document cannot be copied: " + name);
++                    throw new IOException(text("Virtual document cannot be copied: ", "无法复制虚拟文件：") + name);
+                 long size = directory || rows.isNull(3) ? -1 : rows.getLong(3);
+                 String relative = prefix + name;
+                 Entry entry = new Entry(id, relative, directory, size);
+@@ -360,20 +365,20 @@ public final class OmeSafPlugin extends GodotPlugin {
+             long bytes;
+             try (AssetFileDescriptor fd = openRead(resolver, uri, op)) {
+                 total = fd.getLength();
+-                if (total > MAX_ARCHIVE_BYTES) throw new IOException("The backup archive exceeds 1 GiB.");
++                if (total > MAX_ARCHIVE_BYTES) throw new IOException(text("The backup archive exceeds 1 GiB.", "存档 ZIP 超过 1 GiB。"));
+                 requireSpace(parent, Math.max(total, 0));
+-                if (!partial.createNewFile()) throw new IOException("Archive staging file already exists.");
++                if (!partial.createNewFile()) throw new IOException(text("Archive staging file already exists.", "存档暂存文件已存在。"));
+                 created = true;
+                 try (InputStream input = fd.createInputStream();
+                      FileOutputStream output = new FileOutputStream(partial)) {
+                     bytes = transfer(op, input, output, new byte[BUFFER_BYTES], parent, 0, total, MAX_ARCHIVE_BYTES);
+-                    if (total >= 0 && bytes != total) throw new IOException("Backup size changed while reading.");
++                    if (total >= 0 && bytes != total) throw new IOException(text("Backup size changed while reading.", "读取期间存档 ZIP 大小发生变化。"));
+                     output.getFD().sync();
+                 }
+             }
+             synchronized (gate) {
+                 checkCancelled(op);
+-                if (target.exists() || !partial.renameTo(target)) throw new IOException("Cannot publish staged archive.");
++                if (target.exists() || !partial.renameTo(target)) throw new IOException(text("Cannot publish staged archive.", "无法完成存档 ZIP 的暂存。"));
+                 op.committed = true;
+             }
+             progress(op, "copying", bytes, total, true);
+@@ -390,14 +395,14 @@ public final class OmeSafPlugin extends GodotPlugin {
+             checkCancelled(op);
+             File source = archiveSource(op.path);
+             long total = source.length();
+-            if (total > MAX_ARCHIVE_BYTES) throw new IOException("The backup archive exceeds 1 GiB.");
++            if (total > MAX_ARCHIVE_BYTES) throw new IOException(text("The backup archive exceeds 1 GiB.", "存档 ZIP 超过 1 GiB。"));
+             long bytes;
+             try (InputStream input = new FileInputStream(source);
+                  AssetFileDescriptor fd = resolver.openAssetFileDescriptor(uri, "wt", op.signal)) {
+-                if (fd == null) throw new IOException("The provider refused the destination.");
++                if (fd == null) throw new IOException(text("The provider refused the destination.", "文件提供方拒绝写入目标位置。"));
+                 try (OutputStream output = fd.createOutputStream()) {
+                     bytes = transfer(op, input, output, new byte[BUFFER_BYTES], null, 0, total, MAX_ARCHIVE_BYTES);
+-                    if (bytes != total) throw new IOException("Backup size changed while writing.");
++                    if (bytes != total) throw new IOException(text("Backup size changed while writing.", "写入期间存档 ZIP 大小发生变化。"));
+                     output.flush();
+                 }
+             }
+@@ -406,9 +411,9 @@ public final class OmeSafPlugin extends GodotPlugin {
+         } catch (IOException | RuntimeException error) {
+             try {
+                 if (!DocumentsContract.deleteDocument(resolver, uri))
+-                    throw new IOException("The provider refused to remove the unfinished export.");
++                    throw new IOException(text("The provider refused to remove the unfinished export.", "文件提供方拒绝删除未完成的导出文件。"));
+             } catch (IOException | RuntimeException cleanup) {
+-                error.addSuppressed(new IOException("Check the destination for an unfinished export.", cleanup));
++                error.addSuppressed(new IOException(text("Check the destination for an unfinished export.", "请检查目标位置是否留有未完成的导出文件。"), cleanup));
+             }
+             throw error;
+         }
+@@ -424,7 +429,7 @@ public final class OmeSafPlugin extends GodotPlugin {
+             int count = in.read(buffer);
+             checkCancelled(op);
+             if (count < 0) break;
+-            if (count > limit - copied) throw new IOException("The backup archive exceeds 1 GiB.");
++            if (count > limit - copied) throw new IOException(text("The backup archive exceeds 1 GiB.", "存档 ZIP 超过 1 GiB。"));
+             if (localVolume != null) requireSpace(localVolume, count);
+             out.write(buffer, 0, count);
+             copied = Math.addExact(copied, count);
+@@ -435,19 +440,19 @@ public final class OmeSafPlugin extends GodotPlugin {
+ 
+     private static AssetFileDescriptor openRead(ContentResolver resolver, Uri uri, Operation op) throws IOException {
+         AssetFileDescriptor fd = resolver.openAssetFileDescriptor(uri, "r", op.signal);
+-        if (fd == null) throw new IOException("The provider refused to open the document.");
++        if (fd == null) throw new IOException(text("The provider refused to open the document.", "文件提供方拒绝打开文件。"));
+         return fd;
+     }
+ 
+     private ContentResolver resolver() throws IOException {
+         Context context = getContext();
+-        if (context == null) throw new IOException("Android context unavailable.");
++        if (context == null) throw new IOException(text("Android context unavailable.", "Android 上下文不可用。"));
+         return context.getContentResolver();
+     }
+ 
+     private File externalRoot() throws IOException {
+         String path = getExternalFilesDirectory();
+-        if (path.isEmpty()) throw new IOException("App-specific external storage unavailable.");
++        if (path.isEmpty()) throw new IOException(text("App-specific external storage unavailable.", "应用专属外部存储不可用。"));
+         return new File(path).getCanonicalFile();
+     }
+ 
+@@ -455,8 +460,8 @@ public final class OmeSafPlugin extends GodotPlugin {
+         File external = externalRoot();
+         File parent = new File(external, scope).getCanonicalFile();
+         File target = validateChildPath(path, parent, external, namePattern);
+-        if (target.exists()) throw new IOException("Staging path already exists.");
+-        if (!parent.isDirectory() && !parent.mkdirs()) throw new IOException("Cannot create staging parent.");
++        if (target.exists()) throw new IOException(text("Staging path already exists.", "暂存路径已存在。"));
++        if (!parent.isDirectory() && !parent.mkdirs()) throw new IOException(text("Cannot create staging parent.", "无法创建暂存上级目录。"));
+         return target;
+     }
+ 
+@@ -464,7 +469,7 @@ public final class OmeSafPlugin extends GodotPlugin {
+         File external = externalRoot();
+         File parent = new File(external, ".saf-archives").getCanonicalFile();
+         File source = validateChildPath(path, parent, external, "[a-f0-9]{32}\\.zip");
+-        if (!source.isFile()) throw new IOException("The staged ZIP does not exist.");
++        if (!source.isFile()) throw new IOException(text("The staged ZIP does not exist.", "暂存的 ZIP 不存在。"));
+         return source;
+     }
+ 
+@@ -474,7 +479,7 @@ public final class OmeSafPlugin extends GodotPlugin {
+         File canonical = raw.getCanonicalFile();
+         if (!raw.isAbsolute() || !inside(parent, external) || !parent.equals(canonical.getParentFile())
+             || !raw.getName().matches(namePattern) || !raw.getName().equals(canonical.getName()))
+-            throw new IOException("Path outside the app staging area.");
++            throw new IOException(text("Path outside the app staging area.", "路径不在应用暂存区内。"));
+         return canonical;
+     }
+ 
+@@ -516,7 +521,7 @@ public final class OmeSafPlugin extends GodotPlugin {
+     private static void cleanLocal(File target, Exception original) {
+         try { deleteTree(target); }
+         catch (IOException | RuntimeException cleanup) {
+-            original.addSuppressed(new IOException("Staging cleanup failed: " + target.getName(), cleanup));
++            original.addSuppressed(new IOException(text("Staging cleanup failed: ", "暂存清理失败：") + target.getName(), cleanup));
+         }
+     }
+ 
+@@ -529,16 +534,16 @@ public final class OmeSafPlugin extends GodotPlugin {
+         }
+         if (OsConstants.S_ISDIR(mode)) {
+             File[] children = file.listFiles();
+-            if (children == null) throw new IOException("Cannot list staging path.");
++            if (children == null) throw new IOException(text("Cannot list staging path.", "无法列出暂存目录。"));
+             for (File child : children) deleteTree(child);
+         }
+-        if (!file.delete() && file.exists()) throw new IOException("Cannot delete " + file.getName());
++        if (!file.delete() && file.exists()) throw new IOException(text("Cannot delete ", "无法删除 ") + file.getName());
+     }
+ 
+     private interface Work { void run() throws IOException; }
+ 
+     private static final class NoSpace extends IOException {
+-        NoSpace() { super("Not enough free space (16 MiB reserved)."); }
++        NoSpace() { super(text("Not enough free space (16 MiB reserved).", "可用空间不足（需预留 16 MiB）。")); }
+     }
+ 
+     private static final class Operation {
+diff --git a/android/tests/AndroidGenericGameTests.cs b/android/tests/AndroidGenericGameTests.cs
+index 3e3b35c1452cc7ee67270b3fa42c3ed55491a427..ac4545e2228ea71005558dcb4f7dc6f45cfd33b0 100644
+--- a/android/tests/AndroidGenericGameTests.cs
++++ b/android/tests/AndroidGenericGameTests.cs
+@@ -54,7 +54,7 @@ public sealed class AndroidGenericGameTests : IDisposable
+         Assert.Equal(["S4IC415", "S4IC499"], snapshot.Unsupported.Select(game => game.CatalogRevision).Order());
+         AndroidUnsupportedGame unknown = snapshot.Unsupported.Single(game => game.CatalogRevision == "S4IC499");
+         Assert.Contains("S4IC499 / まだ無いゲーム", unknown.Reason);
+-        Assert.Contains("已登记", unknown.Reason);
++        Assert.Contains("Registered", unknown.Reason);
+         // Same catalog revision, other title: name the registered game without running it as that game.
+         Assert.Contains("bg0", snapshot.Unsupported.Single(game => game.CatalogRevision == "S4IC415").Reason);
+     }
+@@ -74,7 +74,7 @@ public sealed class AndroidGenericGameTests : IDisposable
+ 
+         Assert.Equal(known, install?.Root);
+         Assert.Equal("S4IC499", Assert.Single(rejected).CatalogRevision);
+-        Assert.Contains("引擎尚未登记", reports[0].Reason);
++        Assert.Contains("not registered", reports[0].Reason);
+     }
+ 
+     [Fact]
+@@ -109,15 +109,19 @@ public sealed class AndroidGenericGameTests : IDisposable
+     }
+ 
+     [Fact]
+-    public void TheOriginalTextChoiceIsKeptPerGame()
++    public void TheTextEncodingIsKeptPerGame()
+     {
+         var library = Library();
+-        Assert.False(library.UsesOriginalText("arterial"));
+-        library.SetOriginalText("arterial", true);
+-        Assert.True(Library().UsesOriginalText("arterial"));
+-        Assert.False(library.UsesOriginalText("bg0"));
+-        library.SetOriginalText("arterial", false);
+-        Assert.False(library.UsesOriginalText("arterial"));
++        Assert.Equal(AndroidTextEncoding.Auto, library.TextEncoding("arterial"));
++        library.SetTextEncoding("arterial", AndroidTextEncoding.Auto);
++        foreach (var encoding in new[] { AndroidTextEncoding.Gbk, AndroidTextEncoding.ShiftJis })
++        {
++            library.SetTextEncoding("arterial", encoding);
++            Assert.Equal(encoding, Library().TextEncoding("arterial"));
++            Assert.Equal(AndroidTextEncoding.Auto, library.TextEncoding("bg0"));
++        }
++        library.SetTextEncoding("arterial", AndroidTextEncoding.Auto);
++        Assert.Equal(AndroidTextEncoding.Auto, Library().TextEncoding("arterial"));
+     }
+ 
+     // 4:3 and 16:9 canvases on phone, tablet, 16:9 and portrait-narrow screens.
+diff --git a/android/tests/AndroidLaunchTests.cs b/android/tests/AndroidLaunchTests.cs
+index 15c83a600c66e54f67b8bc2cedd0166588bbeb56..dbeae43e180a2df95cc6bfe772a7f6ca3a510c47 100644
+--- a/android/tests/AndroidLaunchTests.cs
++++ b/android/tests/AndroidLaunchTests.cs
+@@ -29,21 +29,6 @@ public sealed class AndroidLaunchTests
+ 
+         Assert.Equal("/sdcard/Android/data/ome/files/games/bg0", config.GameRoot);
+         Assert.False(config.NoMods);
+-        Assert.True(config.TouchControls);
+-        Assert.False(config.TynHost);
+-    }
+-
+-    [Fact]
+-    public void TheConfigReadsTyranorHostOptions()
+-    {
+-        AndroidLaunchConfig config = AndroidLaunchConfig.Parse(
+-            """{"gameRoot":"/storage/emulated/0/Games/bg0","touchControls":false,"tynHost":true,"chineseText":"on","language":"zh-hans"}""");
+-
+-        Assert.Equal("/storage/emulated/0/Games/bg0", config.GameRoot);
+-        Assert.False(config.TouchControls);
+-        Assert.True(config.TynHost);
+-        Assert.Equal(AndroidLaunchConfig.ChineseOn, config.ChineseText);
+-        Assert.Equal("zh-hans", config.Language);
+     }
+ 
+     [Fact]
+diff --git a/android/tests/AndroidUiTextTests.cs b/android/tests/AndroidUiTextTests.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6b3cf8c8a016f5bdb953fc5b8e6326fcd02fd97e
+--- /dev/null
++++ b/android/tests/AndroidUiTextTests.cs
+@@ -0,0 +1,19 @@
++using Ome.Android.Hosting;
++
++public sealed class AndroidUiTextTests
++{
++    [Theory]
++    [InlineData(null, "zh", true)]
++    [InlineData(null, "zh_CN", true)]
++    [InlineData(null, "ZH-Hans", true)]
++    [InlineData(null, "en", false)]
++    [InlineData(null, "ja", false)]
++    [InlineData(null, "zha", false)]
++    [InlineData(null, null, false)]
++    [InlineData("en", "zh", false)]
++    [InlineData("zh-Hans", "en", true)]
++    [InlineData("unknown", "zh", true)]
++    [InlineData("", "en", false)]
++    public void ASavedLanguageComesBeforeTheDeviceLanguage(string? saved, string? locale, bool chinese)
++        => Assert.Equal(chinese, AndroidUiText.IsChinese(saved, locale));
++}
+diff --git a/tools/android/Export-Android.ps1 b/tools/android/Export-Android.ps1
+index 218195f9c5a7092404d9766654ca63cd773a3053..7717f8fc5d6f7e4a511686ae86882906b1d47911 100644
+--- a/tools/android/Export-Android.ps1
++++ b/tools/android/Export-Android.ps1
+@@ -1,11 +1,13 @@
+-# Dot-source the Android toolchain's env.ps1 before running this script.
++#Requires -Version 7.4
+ [CmdletBinding()]
+ param(
+     [ValidateSet('x86_64', 'arm64-v8a', 'universal')]
+     [string]$Arch = 'x86_64',
+     [Parameter(Mandatory)]
+     [string]$Output,
+-    [string]$NativeLibsDir = 'D:/toolchains/ome-android/native-artifacts/ome_movie_ffmpeg'
++    [Parameter(Mandatory)]
++    [string]$NativeLibsDir,
++    [string]$Python = $env:OME_PYTHON
+ )
+ 
+ $ErrorActionPreference = 'Stop'
+@@ -74,6 +76,21 @@ foreach ($item in @(@('java_sdk_path', $env:JAVA_HOME), @('android_sdk_path', $s
+     }
+ }
+ 
++$pythons = if ($Python) { , @($Python) } else { @('python'), @('python3'), @('py', '-3') }
++$pythonCommand = $null
++foreach ($candidate in $pythons) {
++    $command = (Get-Command $candidate[0] -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
++    if (!$command) { continue }
++    $arguments = @($candidate | Select-Object -Skip 1)
++    & $command @arguments -c 'import sys; sys.exit(sys.version_info < (3, 11))' *> $null
++    if ($LASTEXITCODE -eq 0) {
++        $pythonCommand = $command
++        $pythonArguments = $arguments
++        break
++    }
++}
++if (!$pythonCommand) { throw 'Install Python 3.11 or later, or set -Python or OME_PYTHON to its executable.' }
++
+ $abis = switch ($Arch) {
+     'universal' { 'x86_64'; 'arm64-v8a' }
+     default { $Arch }
+@@ -133,12 +150,7 @@ try {
+     $env:OmeVersion = (& git -C $repo describe --tags --match 'v[0-9]*' --dirty=+ --always).Trim()
+     $env:OmeCommit = (& git -C $repo rev-parse --short=12 HEAD).Trim()
+     [IO.Directory]::CreateDirectory((Join-Path $stage 'docs')) | Out-Null
+-    if (Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue) {
+-        & py.exe -3.11 -X utf8 tools/opcodes_build.py --build
+-    }
+-    else {
+-        & python.exe -X utf8 tools/opcodes_build.py --build
+-    }
++    & $pythonCommand @pythonArguments -X utf8 tools/opcodes_build.py --build
+     if ($LASTEXITCODE -ne 0) { throw 'Opcode generation failed.' }
+     Require-File (Join-Path $stage 'build/opcodes.json') 'Generated opcode metadata'
+ 
