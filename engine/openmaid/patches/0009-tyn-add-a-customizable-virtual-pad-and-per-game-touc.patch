@@ -682,7 +682,7 @@ index 0000000000000000000000000000000000000000..0bde887f9a254da929643e848d015b03
 +    }
 +}
 diff --git a/android/godot/AndroidTouchOverlay.cs b/android/godot/AndroidTouchOverlay.cs
-index b02e202543f9abbbd2677ac571ffbc3e2363ca54..3dd6e74fd8d63bc8cfcc17161a31c1527eaf8e57 100644
+index b02e202543f9abbbd2677ac571ffbc3e2363ca54..d176278c20789bcdadd2b0e6af20c8a197f23dd5 100644
 --- a/android/godot/AndroidTouchOverlay.cs
 +++ b/android/godot/AndroidTouchOverlay.cs
 @@ -4,15 +4,18 @@ using static Ome.Android.Hosting.AndroidUiText;
@@ -717,7 +717,13 @@ index b02e202543f9abbbd2677ac571ffbc3e2363ca54..3dd6e74fd8d63bc8cfcc17161a31c152
          foreach (Shortcut action in Enum.GetValues<Shortcut>())
          {
              if (action == Shortcut.Library && _safLibrary == null) continue;
-@@ -48,22 +52,38 @@ public partial class AndroidMain
+@@ -43,29 +47,48 @@ public partial class AndroidMain
+     }
+ 
+     private StyleBoxFlat ShortcutStyle(Color fill, Color border)
+-        => AndroidUiStyle.Box(fill with { A = 0.85f }, border, InterfacePixels(1), InterfacePixels(10), 0, InterfacePixels(6));
++        => AndroidUiStyle.Box(fill with { A = 0.85f }, border, InterfacePixels(1), InterfacePixels(10), InterfacePixels(8), InterfacePixels(6));
+ 
      private void LayoutTouchOverlay()
      {
          if (_touchOverlay == null || _canvas.Width <= 0) return;
@@ -740,6 +746,7 @@ index b02e202543f9abbbd2677ac571ffbc3e2363ca54..3dd6e74fd8d63bc8cfcc17161a31c152
 +            var handle = _shortcuts[Shortcut.Toggle];
 +            int side = InterfacePixels(40), gap = InterfacePixels(10);
 +            handle.Icon = AndroidUiStyle.Icon(AndroidPadStyle.RestoreIcon, InterfacePixels(20));
++            handle.IconAlignment = HorizontalAlignment.Center;
 +            handle.VerticalIconAlignment = VerticalAlignment.Center;
 +            handle.Size = new Vector2(side * 1.3f, side);
 +            handle.Position = new Vector2(Size.X - (float)safeRight - handle.Size.X - gap, gap);
@@ -758,11 +765,16 @@ index b02e202543f9abbbd2677ac571ffbc3e2363ca54..3dd6e74fd8d63bc8cfcc17161a31c152
              {
                  var button = _shortcuts[actions[i]];
                  button.Icon = AndroidUiStyle.Icon(ShortcutIcon(actions[i]), InterfacePixels(18));
-+                button.VerticalIconAlignment = VerticalAlignment.Top;
++                // Beside the pad the rows are short, so the icon goes left of the label instead of above it.
++                button.IconAlignment = top ? HorizontalAlignment.Left : HorizontalAlignment.Center;
++                button.VerticalIconAlignment = top ? VerticalAlignment.Center : VerticalAlignment.Top;
                  button.AddThemeFontSizeOverride("font_size", InterfacePixels(13));
-                 button.AddThemeConstantOverride("h_separation", InterfacePixels(1));
+-                button.AddThemeConstantOverride("h_separation", InterfacePixels(1));
++                button.AddThemeConstantOverride("h_separation", InterfacePixels(top ? 6 : 1));
                  button.Position = new Vector2((float)rects[i].X, (float)rects[i].Y);
-@@ -77,11 +97,13 @@ public partial class AndroidMain
+                 button.Size = new Vector2((float)rects[i].Width, (float)rects[i].Height);
+             }
+@@ -77,11 +100,13 @@ public partial class AndroidMain
          Shortcut.Cancel => T("R-Click", "右键"),
          Shortcut.Menu => T("Menu", "菜单"),
          Shortcut.Log => T("Log", "历史"),
@@ -777,7 +789,7 @@ index b02e202543f9abbbd2677ac571ffbc3e2363ca54..3dd6e74fd8d63bc8cfcc17161a31c152
      };
  
      private string ShortcutIcon(Shortcut action) => action switch
-@@ -89,15 +111,18 @@ public partial class AndroidMain
+@@ -89,15 +114,18 @@ public partial class AndroidMain
          Shortcut.Cancel => AndroidUiStyle.MouseIcon,
          Shortcut.Menu => AndroidUiStyle.MenuIcon,
          Shortcut.Log => AndroidUiStyle.LogIcon,
@@ -797,7 +809,7 @@ index b02e202543f9abbbd2677ac571ffbc3e2363ca54..3dd6e74fd8d63bc8cfcc17161a31c152
          if (down && !cancelled)
          {
              foreach (var (action, button) in _shortcuts)
-@@ -107,8 +132,9 @@ public partial class AndroidMain
+@@ -107,8 +135,9 @@ public partial class AndroidMain
                  button.SetPressedNoSignal(true);
                  return true;
              }
@@ -808,7 +820,7 @@ index b02e202543f9abbbd2677ac571ffbc3e2363ca54..3dd6e74fd8d63bc8cfcc17161a31c152
          if (!_overlayTouches.Remove(finger, out Shortcut captured)) return false;
          Button target = _shortcuts[captured];
          if (!cancelled && target.Visible && target.GetGlobalRect().HasPoint(position))
-@@ -117,6 +143,18 @@ public partial class AndroidMain
+@@ -117,6 +146,18 @@ public partial class AndroidMain
          return true;
      }
  
@@ -827,7 +839,7 @@ index b02e202543f9abbbd2677ac571ffbc3e2363ca54..3dd6e74fd8d63bc8cfcc17161a31c152
      private void ActivateShortcut(Shortcut action)
      {
          switch (action)
-@@ -124,14 +162,13 @@ public partial class AndroidMain
+@@ -124,14 +165,13 @@ public partial class AndroidMain
              case Shortcut.Cancel: RightClick(); break;
              case Shortcut.Menu: OpenExitConfirmation(); break;
              case Shortcut.Log: _waits?.MouseWheel(120); break;
@@ -845,7 +857,7 @@ index b02e202543f9abbbd2677ac571ffbc3e2363ca54..3dd6e74fd8d63bc8cfcc17161a31c152
          }
      }
  
-@@ -143,6 +180,7 @@ public partial class AndroidMain
+@@ -143,6 +183,7 @@ public partial class AndroidMain
              {
                  Shortcut.Skip => _skipHeld,
                  Shortcut.Auto => _vm?.SkipAndAuto.AutoMessageEnabled == true,
@@ -853,7 +865,7 @@ index b02e202543f9abbbd2677ac571ffbc3e2363ca54..3dd6e74fd8d63bc8cfcc17161a31c152
                  _ => false,
              };
              button.SetPressedNoSignal(active || _overlayTouches.ContainsValue(action));
-@@ -151,6 +189,7 @@ public partial class AndroidMain
+@@ -151,6 +192,7 @@ public partial class AndroidMain
  
      private void CloseTouchOverlay()
      {
@@ -1234,10 +1246,10 @@ index 0000000000000000000000000000000000000000..819f0b9657c5e696763a755dd5081cf3
 +}
 diff --git a/android/hosting/AndroidPadText.cs b/android/hosting/AndroidPadText.cs
 new file mode 100644
-index 0000000000000000000000000000000000000000..3d87ca8ec30d184cf4130af7090966c21f0358d7
+index 0000000000000000000000000000000000000000..47175fa2503f34546cfd8ac114b9812980076d2b
 --- /dev/null
 +++ b/android/hosting/AndroidPadText.cs
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,68 @@
 +using static Ome.Android.Hosting.AndroidUiText;
 +
 +namespace Ome.Engine.Hosting;
@@ -1283,7 +1295,7 @@ index 0000000000000000000000000000000000000000..3d87ca8ec30d184cf4130af7090966c2
 +        "The keys send the keyboard keys the game reads: arrows move, Z confirms, X cancels, hold C to skip; "
 +        + "the rest match the game's key settings. The layout editor moves, resizes, adds, removes and remaps keys "
 +        + "for each game.",
-+        "按键发送的是游戏认的键盘键：方向键移动，Z 决定、X 取消、按住 C 快进，其余对应游戏「按键设置」里的键。"
++        "按键发送的是游戏认的键盘键：方向键移动，Z\u00a0决定、X\u00a0取消、按住\u00a0C\u00a0快进，其余对应游戏「按键设置」里的键。"
 +        + "在自定义布局里可拖动位置、调整大小、增删按键和改键，按游戏分别保存。");
 +    public static string Done => T("Done", "完成");
 +    public static string AddKey => T("Add key", "添加按键");
@@ -1297,15 +1309,17 @@ index 0000000000000000000000000000000000000000..3d87ca8ec30d184cf4130af7090966c2
 +    public static string RemapTo(AndroidPadKey key) => T($"Key: {AndroidPadKeys.Cap(key)} {Caption(key)}",
 +                                                         $"改键：{AndroidPadKeys.Cap(key)} {Caption(key)}");
 +    public static string Delete => T("Delete", "删除");
-+    public static string EditorHint => T("Drag keys to move them; select one to resize, remap or delete it. The game is paused.",
-+                                         "拖动按键调整位置；点选后可缩放、改键或删除。编辑时游戏暂停。");
++    public static string EditorHint => T(
++        "Drag keys to move them; select one to resize, remap or delete it. The script waits and gets no input "
++        + "meanwhile; a playing movie goes on.",
++        "拖动按键调整位置；点选后可缩放、改键或删除。编辑期间游戏脚本暂停、不接收输入，正在播放的动画会继续。");
 +    public static string ChooseNewKey => T("Which key to add", "添加哪个键");
 +    public static string ChooseRemap => T("Change to which key", "改成哪个键");
 +    public static string Saved => T("Key layout saved", "按键布局已保存");
 +    public static string Restored => T("Default key layout restored", "已恢复默认按键布局");
 +}
 diff --git a/android/hosting/AndroidStageLayout.cs b/android/hosting/AndroidStageLayout.cs
-index 0638726ea56c5e735028fece2c287f7bb594010f..0d516f241ecd741ef9806dc99477bb3f931eda48 100644
+index 0638726ea56c5e735028fece2c287f7bb594010f..c03edc678fe81dfb474c71b7e7f8886002526c6b 100644
 --- a/android/hosting/AndroidStageLayout.cs
 +++ b/android/hosting/AndroidStageLayout.cs
 @@ -13,27 +13,33 @@ internal static class AndroidStageLayout
@@ -1327,7 +1341,7 @@ index 0638726ea56c5e735028fece2c287f7bb594010f..0d516f241ecd741ef9806dc99477bb3f
 -    /// <summary>A column of <paramref name="count"/> buttons, centred on the screen's height in the bar left or right of
 -    /// the canvas.</summary>
 +    /// <summary>A column of <paramref name="count"/> buttons in the bar left or right of the canvas, centred on the
-+    /// screen's height, or compact from its top when <paramref name="top"/> leaves the bottom to the virtual pad. Both
++    /// screen's height, or as short rows from its top when <paramref name="top"/> leaves the bottom to the virtual pad. Both
 +    /// stay clear of a display cutout <paramref name="safe"/> pixels wide.</summary>
      public static AndroidButtonRect[] Column(AndroidCanvasRect canvas, double screenWidth, double screenHeight,
 -                                             int count, bool right)
@@ -1342,7 +1356,7 @@ index 0638726ea56c5e735028fece2c287f7bb594010f..0d516f241ecd741ef9806dc99477bb3f
 +        double bar = canvas.X - safe;
 +        double margin = Math.Min(Pixels(8, screenHeight), bar / 4);
 +        double width = Math.Max(0, Math.Min(Pixels(92, screenHeight), bar - 2 * margin));
-+        double height = Math.Min(Pixels(top ? 48 : 68, screenHeight), (screenHeight - (count - 1) * margin) / count);
++        double height = Math.Min(Pixels(top ? 40 : 68, screenHeight), (screenHeight - (count - 1) * margin) / count);
 +        double x = safe + (bar - width) / 2;
          if (right) x = screenWidth - x - width;
 -        double top = (screenHeight - (count * height + (count - 1) * margin)) / 2;
