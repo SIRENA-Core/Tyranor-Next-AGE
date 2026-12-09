@@ -20,7 +20,7 @@ Tyranor-Next-AGE/
 ## 上游同步与补丁规则
 
 - **不拷贝上游源码**：本仓库不包含 `OpenMaidEngine` 源码，而是通过 [`engine/openmaid/source-lock.json`](engine/openmaid/source-lock.json) 锁定上游 `develop` 提交（当前为 [`eca38ffeeca5`](https://github.com/OpenMaid/OpenMaidEngine/tree/eca38ffeeca50c4ff8fa4426520504d40c4ace9a)，标签 `v0.14.0`，MIT 协议）。
-- **所有引擎与 Android 运行时新增/修改均以补丁维护**：当前全部 Android 实现（独立 `android/hosting`、`android/godot` 运行时、简体中文悬浮快捷栏与弹窗 UI、双 ABI FFmpeg 构建脚本、Godot SAF 插件、GBK/`ome-text` 汉化适配、断电存档容灾与 133 项专项单测）均以 `git format-patch` 补丁系列保存在 [`engine/openmaid/patches/`](engine/openmaid/patches/README.md)，每份补丁记录 SHA-256 于 `source-lock.json`。
+- **所有引擎与 Android 运行时新增/修改均以补丁维护**：当前全部 Android 实现（独立 `android/hosting`、`android/godot` 运行时、中英双语悬浮快捷栏/菜单/弹窗 UI、可自定义虚拟按键、双 ABI FFmpeg 构建脚本、Godot SAF 插件、GBK/`ome-text` 汉化适配、断电存档容灾与 226 项专项单测）均以 `git format-patch` 补丁系列保存在 [`engine/openmaid/patches/`](engine/openmaid/patches/README.md)，每份补丁记录 SHA-256 于 `source-lock.json`。
 - **发版自动同步上游**：推送 `v*` 标签或通过 `Build OpenMaid Host APK` 工作流传入 `release_tag` 触发发版时，会自动调用 [`tools/openmaid/sync-upstream.py`](tools/openmaid/sync-upstream.py) 拉取 `OpenMaidEngine` 最新提交、重放补丁系列、刷新 `profiles.json` 与 `source-lock.json` 并发布 [`Tyranor-Next-AGE.apk`](../../releases/latest/download/Tyranor-Next-AGE.apk)。
 
 ## 与 Tyranor-Next 的启动契约
@@ -52,7 +52,19 @@ Tyranor-Next-AGE/
 | `language` | `""` / `"zh-hans"` / `"zh-hant"` / `"ja"` / `"en"` | `""` | `ome-text/` 语言包标签（留空随主程序 `LOCALE`） |
 | `noMods` | `boolean` | `true` | 禁用外部 Mod 注入以保持原版兼容启动 |
 | `allowBmpAsAgf` | `boolean` | `false` | 强制允许将伪装 `.AGF` 的 BMP 贴图作为图片加载 |
-| `touchControls` | `boolean` | `true` | 是否在宽屏黑边区域显示悬浮触控快捷栏 |
+| `touchControls` | `boolean` | `true` | 是否显示悬浮快捷栏与虚拟按键（`false` 时两者都不显示） |
+
+### 补丁分层：通用运行时与 TYN 专属
+
+补丁 `0006`–`0009` 是与上游 [OpenMaidEngine PR #5](https://github.com/OpenMaid/OpenMaidEngine/pull/5) 对齐的通用 Android 运行时（`0006` 使 `android/` 与 PR #5 的独立构建一致，`0007`–`0009` 为模态挂起修复、宿主扩展点 `AndroidHostOptions` 与虚拟按键），其中不含任何 TYN 相关内容；`0010` 是唯一的 TYN 专属补丁，只新增 `AndroidMain.TynHost.cs`、`TynLaunchOptions.cs` 及其单测，经 `ConfigureHost` 扩展点读取 `tyn-launch.json` 的 `tynHost` / `touchControls` / `language`。以后改通用运行时时，请在补丁分支上与 TYN 专属改动分开提交。
+
+## 游戏内悬浮按键与虚拟按键
+
+- **快捷栏**：左侧「右键 / 历史 / 菜单 / 设置」，右侧「自动 / 快进 / 截图 / 按键 / 隐藏」，图标+文字，开启中的功能高亮。「隐藏」会收起全部悬浮按钮，只在右上角留一个「···」小把手，点它恢复。界面文字跟随启动配置的 `language`（中文或英文），没有时跟随系统，也可在游戏菜单里切换。
+- **虚拟按键**：默认关闭，不挡纯剧情游戏的画面；点「按键」或在「设置」里开启。按键发送的是 AGE 引擎认的 Win32 键盘键，所以对各款 AGE 游戏通用：方向键（八方向）、`Z` 决定、`X` 取消、`C` 按住快进、`Shift` 特殊、`PgUp`/`PgDn` 前后切换、`Tab` / `Q` / `Space` 副键。支持按住、多指同按和滑动换键，弹窗、切后台、隐藏或进入编辑时会静默松开所有按键，不会卡键。
+- **自定义布局**：「设置 → 自定义按键布局」进入编辑模式，此时游戏暂停且不接收输入。可以拖动位置、放大缩小、添加按键或方向键、删除，以及从列表中给按键改键（含 `Enter` / `Esc` / `Backspace` / `Ctrl`）。可以保存、取消或恢复默认。
+- **保存位置**：开关、隐藏状态、不透明度与布局按游戏分别保存在该游戏数据目录的 `android-overlay.json` 中。坐标按屏幕比例保存，换分辨率也不会跑出屏幕；文件损坏时回退默认布局。
+- **为何走键盘而不是手柄通道**：游戏自带的「ボタン設定」页改的是**手柄按钮到逻辑动作**的映射（op `0x107`），键盘键由脚本固定（op `0x10c`，界面上标注的 `[Z]`、`[X]` 等），游戏还会直接轮询键盘（op `0x10e`）。Android 端目前也不转发手柄输入，所以虚拟按键统一走键盘通道。
 
 ## 游戏识别目录
 

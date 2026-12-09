@@ -4,9 +4,18 @@
 
 ## Unreleased
 
+### Added
+- 新增补丁 `0009`：游戏内可开关、可隐藏的虚拟按键（八方向键 + `Z`/`X`/`C`/`Shift`/`PgUp`/`PgDn`/`Tab`/`Q`/`Space`，走 AGE 引擎的 Win32 键盘键），支持按住、多指和滑动换键，弹窗、切后台、隐藏或编辑时静默松开所有按键；「设置」面板可调开关与不透明度，并可进入自定义布局编辑模式（拖动、缩放、增删、改键、保存/取消/恢复默认），按游戏保存到 `android-overlay.json`。
+- 新增补丁 `0008`：通用宿主扩展点 `AndroidHostOptions` 与 `ConfigureHost` 分部方法；补丁 `0010`（TYN 专属）经此读取 `tyn-launch.json` 的 `tynHost` / `touchControls` / `language`，`touchControls` 的含义与默认值不变。
+
 ### Changed
+- 新增补丁 `0006`：Android 运行时与 OpenMaidEngine PR #5 的独立构建对齐，带来统一的 `AndroidUiStyle` 主题与 SVG 图标、中英双语界面（`AndroidUiText`）、新的游戏菜单（继续 / 返回标题 / 语言 / 退出）、启动页与失败页、提示条及游戏库改进；TYN 启动时界面语言跟随 `language`，没有时跟随系统。
+- 快捷栏新增「设置」「按键」，「隐藏」改为收起全部悬浮按钮，只留右上角「···」把手；虚拟按键开启时快捷栏改为顶部紧凑排列，并避开刘海等异形屏区域。
 - 新增补丁 `0005-tyn-localize-Android-runtime-UI-overlays-and-dialogs.patch`：将 Android 运行时悬浮快捷栏（右键 / 菜单 / 历史 / 自动 / 快进 / 截图 / 游戏库 / 隐藏 / 工具）、游戏菜单与诊断/脚本错误/Mod 缺失/文本输入/只读存档弹窗、启动引导页及截图提示中文化，并为 UI 控件接入 `Noto Sans CJK SC` / `Noto Sans SC` 系统字体回退链（保留内置 `Noto Sans JP` 兜底）。
 - 更新 `README.md` 中《神采炼金大师》Android 端真机（`arm64-v8a`）联动 `Tyranor-Next` 的汉化运行时 UI 与强杀冷启存读档验证记录。
+
+### Fixed
+- 新增补丁 `0007`：修复对话框或游戏库打开时切后台再恢复，前端模态挂起计数泄漏导致游戏卡住的问题。
 
 ## v1.0.0
 

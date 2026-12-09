@@ -21,6 +21,16 @@ index 0000000000000000000000000000000000000000..d4c218d51ed7a24fc37b79acb0658a30
 +    partial void ConfigureHost(string[] args, ref AndroidHostOptions host)
 +        => host = TynLaunchOptions.Read(host, ArgumentValue(args, "--data-root"));
 +}
+diff --git a/android/godot/addons/ome_saf/export_plugin.gd b/android/godot/addons/ome_saf/export_plugin.gd
+index 7fa95a9e32415ebc4f90dd3f31a76baaf06afa17..ac15617c7651ea36593ec051db791f2a66f3e568 100644
+--- a/android/godot/addons/ome_saf/export_plugin.gd
++++ b/android/godot/addons/ome_saf/export_plugin.gd
+@@ -21,4 +21,4 @@ class SafExport extends EditorExportPlugin:
+ 	func _get_android_libraries(_platform: EditorExportPlatform, debug: bool) -> PackedStringArray:
+ 		if debug:
+ 			return PackedStringArray(["ome_saf/saf-debug.aar"])
+-		return PackedStringArray()
++		return PackedStringArray(["ome_saf/saf-release.aar"])
 diff --git a/android/hosting/TynLaunchOptions.cs b/android/hosting/TynLaunchOptions.cs
 new file mode 100644
 index 0000000000000000000000000000000000000000..4d507174f3afe00e76b78a2c5876be8b11187de6
