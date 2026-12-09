@@ -46,7 +46,7 @@
       },
       {
         "file": "0009-tyn-add-a-customizable-virtual-pad-and-per-game-touc.patch",
-        "sha256": "c740a2a03d697b26f6a6d082b720389055fc363c9ad4a523d828e885a31387af"
+        "sha256": "86b076c52f2da394681361c8bcb206f7d3fe7236b90e17b590915f1c336df4b7"
       },
       {
         "file": "0010-tyn-read-Tyranor-Next-launch-options-through-the-run.patch",
