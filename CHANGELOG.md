@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+## v1.2.0
+
+- 同步 OpenMaidEngine `develop` 至 [`31bd942017dc`](https://github.com/OpenMaid/OpenMaidEngine/commit/31bd942017dc954804cf2ecc17d885ead4d2213e)，刷新内嵌游戏识别目录，适配音频缓存、GPU 渲染和共享字体接口。
+- 宿主将存档和运行设置保存到游戏根目录下的 `ome-data/`。首次启动时按 `gameKey` 迁移旧数据，保留原件，不覆盖已有进度。
+
 ## v1.1.0
 
 ### Added

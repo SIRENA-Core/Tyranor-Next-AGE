@@ -9,3 +9,4 @@
 0008-tyn-add-host-options-for-apps-that-embed-the-Android.patch
 0009-tyn-add-a-customizable-virtual-pad-and-per-game-touc.patch
 0010-tyn-read-Tyranor-Next-launch-options-through-the-run.patch
+0011-tyn-adapt-Android-audio-GPU-rendering-and-fonts-to-u.patch

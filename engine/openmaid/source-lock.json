@@ -4,8 +4,8 @@
   "upstream": {
     "repo": "https://github.com/OpenMaid/OpenMaidEngine.git",
     "branch": "develop",
-    "commit": "3a8c3588d2d20d7bc42afa2ca57ad2e350a3e10a",
-    "tag": "v0.14.0",
+    "commit": "31bd942017dc954804cf2ecc17d885ead4d2213e",
+    "tag": "v0.14.1",
     "license": "MIT"
   },
   "patches": {
@@ -51,6 +51,10 @@
       {
         "file": "0010-tyn-read-Tyranor-Next-launch-options-through-the-run.patch",
         "sha256": "aa37859790d9570c4bafed9bbd4189bc8e04a3af0ff0a22080fc61c0f5034177"
+      },
+      {
+        "file": "0011-tyn-adapt-Android-audio-GPU-rendering-and-fonts-to-u.patch",
+        "sha256": "2b061749116eece545a332f391bf9e2fc9a12aadf3f0bbb2cabd8480423a0b92"
       }
     ]
   },
@@ -61,8 +65,8 @@
     "launchAction": "com.tyranor.next.action.LAUNCH_AGE",
     "minSdk": 24,
     "targetSdk": 36,
-    "versionCode": 4,
-    "versionName": "1.1.0",
+    "versionCode": 5,
+    "versionName": "1.2.0",
     "dotNetVersion": "10.0",
     "godotVersion": "4.7.stable.mono"
   },

@@ -19,7 +19,7 @@ Tyranor-Next-AGE/
 
 ## 上游同步与补丁规则
 
-- **不拷贝上游源码**：本仓库不包含 `OpenMaidEngine` 源码，而是通过 [`engine/openmaid/source-lock.json`](engine/openmaid/source-lock.json) 锁定上游 `develop` 提交（当前为 [`eca38ffeeca5`](https://github.com/OpenMaid/OpenMaidEngine/tree/eca38ffeeca50c4ff8fa4426520504d40c4ace9a)，标签 `v0.14.0`，MIT 协议）。
+- **不拷贝上游源码**：本仓库不包含 `OpenMaidEngine` 源码，而是通过 [`engine/openmaid/source-lock.json`](engine/openmaid/source-lock.json) 锁定上游 `develop` 提交（当前为 [`31bd942017dc`](https://github.com/OpenMaid/OpenMaidEngine/tree/31bd942017dc954804cf2ecc17d885ead4d2213e)，最近标签 `v0.14.1`，MIT 协议）。
 - **所有引擎与 Android 运行时新增/修改均以补丁维护**：当前全部 Android 实现（独立 `android/hosting`、`android/godot` 运行时、中英双语悬浮快捷栏/菜单/弹窗 UI、可自定义虚拟按键、双 ABI FFmpeg 构建脚本、Godot SAF 插件、GBK/`ome-text` 汉化适配、断电存档容灾与 226 项专项单测）均以 `git format-patch` 补丁系列保存在 [`engine/openmaid/patches/`](engine/openmaid/patches/README.md)，每份补丁记录 SHA-256 于 `source-lock.json`。
 - **发版自动同步上游**：推送 `v*` 标签或通过 `Build OpenMaid Host APK` 工作流传入 `release_tag` 触发发版时，会自动调用 [`tools/openmaid/sync-upstream.py`](tools/openmaid/sync-upstream.py) 拉取 `OpenMaidEngine` 最新提交、重放补丁系列、刷新 `profiles.json` 与 `source-lock.json` 并发布 [`Tyranor-Next-AGE.apk`](../../releases/latest/download/Tyranor-Next-AGE.apk)。
 
@@ -37,13 +37,21 @@ Tyranor-Next-AGE/
 | `com.tyranor.next.extra.ENGINE` | `string`，固定为 `"age"` |
 | `com.tyranor.next.extra.GAME_DIR` | `string`，游戏根目录绝对路径（禁止 `..` 与相对路径） |
 | `com.tyranor.next.extra.LAUNCH_TARGET` | `string`（可选），匹配 `profiles.json` 中的 Profile ID（如 `bg0`、`verita`、`arterial`） |
-| `com.tyranor.next.extra.GAME_KEY` | `string`（可选），`SHA-256("<profile>\n<canonicalDir>")` 64 位小写 Hex |
+| `com.tyranor.next.extra.GAME_KEY` | `string`（可选），16～64 位十六进制，用于查找旧档。省略时使用 `SHA-256("<profile>\n<canonicalDir>")` |
 | `com.tyranor.next.extra.SETTINGS_JSON` | `string`（可选），UTF-8 JSON 运行配置 |
 | `com.tyranor.next.extra.LOCALE` | `string`（可选），主程序语言（如 `zh-CN` / `ja` / `en`） |
 
+### 存档与旧版迁移
+
+宿主将 `<GAME_DIR>/ome-data/` 作为 `--data-root`。存档通常位于 `ome-data/SAVE/`，具体子目录由游戏的 `SAVEPATH` 和 `REGFILEPATH` 决定。移动或备份游戏时，请保留整个 `ome-data/`。同一游戏目录下的不同启动配置共用这份数据。
+
+- 首次启动时，若目标目录不存在或为空，宿主按原来的 `gameKey` 查找 `<ExternalFilesDir>/games/<gameKey>/ome-data/`，复制存档、恢复快照和运行设置，保留旧目录。旧配置无法确认游戏路径时会询问是否复制。
+- 目标目录非空时直接使用其中的数据，不合并旧档。复制失败时停止启动，可在恢复写入权限或释放空间后重试。
+- 如果升级前已移动游戏，同时 `gameKey` 也发生变化，宿主无法自动匹配旧档。请在游戏关闭时将对应旧目录的内容备份后复制到空的 `<GAME_DIR>/ome-data/`。
+
 ### 下发设置项（`SETTINGS_JSON`）
 
-宿主按每款游戏独立的 `<ExternalFilesDir>/games/<gameKey>/ome-data/tyn-launch.json` 落盘配置并传递命令行参数：
+宿主每次启动时写入 `<GAME_DIR>/ome-data/tyn-launch.json`，并传递命令行参数。
 
 | JSON 键 | 类型与可选值 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -56,7 +64,7 @@ Tyranor-Next-AGE/
 
 ### 补丁分层：通用运行时与 TYN 专属
 
-补丁 `0006`–`0009` 是与上游 [OpenMaidEngine PR #5](https://github.com/OpenMaid/OpenMaidEngine/pull/5) 对齐的通用 Android 运行时（`0006` 使 `android/` 与 PR #5 的独立构建一致，`0007`–`0009` 为模态挂起修复、宿主扩展点 `AndroidHostOptions` 与虚拟按键），其中不含任何 TYN 相关内容；`0010` 是唯一的 TYN 专属补丁，只新增 `AndroidMain.TynHost.cs`、`TynLaunchOptions.cs` 及其单测，经 `ConfigureHost` 扩展点读取 `tyn-launch.json` 的 `tynHost` / `touchControls` / `language`。以后改通用运行时时，请在补丁分支上与 TYN 专属改动分开提交。
+补丁 `0006`–`0009` 是与上游 [OpenMaidEngine PR #5](https://github.com/OpenMaid/OpenMaidEngine/pull/5) 对齐的通用 Android 运行时（`0006` 使 `android/` 与 PR #5 的独立构建一致，`0007`–`0009` 为模态挂起修复、宿主扩展点 `AndroidHostOptions` 与虚拟按键），其中不含任何 TYN 相关内容；`0010` 是唯一的 TYN 专属补丁，只新增 `AndroidMain.TynHost.cs`、`TynLaunchOptions.cs` 及其单测，经 `ConfigureHost` 扩展点读取 `tyn-launch.json` 的 `tynHost` / `touchControls` / `language`。补丁 `0011` 适配上游的音频缓存、GPU 渲染和共享字体接口。以后改通用运行时时，请在补丁分支上与 TYN 专属改动分开提交。
 
 ## 游戏内悬浮按键与虚拟按键
 
@@ -73,7 +81,7 @@ Tyranor-Next-AGE/
 
 ## 已测试可游玩游戏与引擎支持清单
 
-按验证层级区分：**Android 实测可游玩**指已在 Android / MuMu 模拟器实机环境完成启动并推进至游玩/存读档流程；**P3 / M3 引擎完整支持**指上游 `OpenMaidEngine`（当前锁定 [`v0.14.0`](https://github.com/OpenMaid/OpenMaidEngine/tree/v0.14.0)）已实现该作脚本全部指令并具备完整存档兼容与 `drive` 自动化场景回归（桌面端实测对照，部分作品尚待补齐 Android 端实测）。
+按验证层级区分：**Android 实测可游玩**指已在 Android / MuMu 模拟器实机环境完成启动并推进至游玩/存读档流程；**P3 / M3 引擎完整支持**指上游 `OpenMaidEngine`（当前锁定 [`31bd942017dc`](https://github.com/OpenMaid/OpenMaidEngine/tree/31bd942017dc954804cf2ecc17d885ead4d2213e)）已实现该作脚本全部指令并具备完整存档兼容与 `drive` 自动化场景回归（桌面端实测对照，部分作品尚待补齐 Android 端实测）。
 
 ### Android 端实测可游玩（5 部，含多种汉化形态）
 
@@ -112,7 +120,7 @@ Tyranor-Next-AGE/
 ```bash
 # 1. 在仓库外部克隆锁定版本的 OpenMaidEngine
 git -c core.autocrlf=false clone https://github.com/OpenMaid/OpenMaidEngine.git ../openmaid-src
-git -C ../openmaid-src checkout --detach eca38ffeeca50c4ff8fa4426520504d40c4ace9a
+git -C ../openmaid-src checkout --detach 31bd942017dc954804cf2ecc17d885ead4d2213e
 
 # 2. 运行 Python 工具单测、Manifest 校验、Java 宿主契约测试与上游补丁校验
 python tools/openmaid/check-host-manifest.py

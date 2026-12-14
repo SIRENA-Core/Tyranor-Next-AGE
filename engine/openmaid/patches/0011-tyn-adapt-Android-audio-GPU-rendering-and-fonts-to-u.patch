@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Weiss-UltimateSavior <weiss450006@gmail.com>
+Date: Mon, 14 Dec 2026 18:19:40 +0800
+Subject: [PATCH] tyn: adapt Android audio, GPU rendering and fonts to upstream
+
+
+diff --git a/android/godot/AndroidAudioDevice.cs b/android/godot/AndroidAudioDevice.cs
+index edf30170dc80835961ad9bf6ad709c534e4c48af..9ec06901265f7d6a3671d8a455d8cc46b5882972 100644
+--- a/android/godot/AndroidAudioDevice.cs
++++ b/android/godot/AndroidAudioDevice.cs
+@@ -41,6 +41,49 @@ public partial class AndroidMain : IAudioDevice
+     void IAudioDevice.Load(int channel, AudioBus bus, AudioClip clip)
+         => PostAudio(() => LoadAudioChannel(channel, bus, clip));
+ 
++    // 缓存与播放器均在主线程操作。播放区间会修改 WAV 循环点，复用时恢复解码初值。
++    private readonly AudioStream?[] _channelStreams = new AudioStream?[AudioChannelCount];
++    private readonly Dictionary<int, (AudioStream? Stream, int Begin, int End)> _keptSounds = new();
++
++    void IAudioDevice.LoadAndKeep(int channel, AudioBus bus, AudioClip clip, int sound)
++        => PostAudio(() =>
++        {
++            ForgetSound(sound);
++            AudioStream? stream = DecodeClip(clip);
++            var wav = stream as AudioStreamWav;
++            _keptSounds[sound] = (stream, wav?.LoopBegin ?? 0, wav?.LoopEnd ?? 0);
++            SetChannelStream(channel, bus, stream);
++        });
++
++    void IAudioDevice.LoadKept(int channel, AudioBus bus, int sound)
++        => PostAudio(() =>
++        {
++            _keptSounds.TryGetValue(sound, out var kept);
++            if (kept.Stream is AudioStreamWav wav)
++            {
++                wav.LoopBegin = kept.Begin;
++                wav.LoopEnd = kept.End;
++            }
++            SetChannelStream(channel, bus, kept.Stream);
++        });
++
++    void IAudioDevice.Forget(int sound) => PostAudio(() => ForgetSound(sound));
++
++    private void ForgetSound(int sound)
++    {
++        if (_keptSounds.Remove(sound, out var kept)) ReleaseIfUnused(kept.Stream);
++    }
++
++    private void ReleaseIfUnused(AudioStream? stream)
++    {
++        if (stream == null) return;
++        foreach (var kept in _keptSounds.Values)
++            if (ReferenceEquals(kept.Stream, stream)) return;
++        foreach (var held in _channelStreams)
++            if (ReferenceEquals(held, stream)) return;
++        stream.Dispose();
++    }
++
+     void IAudioDevice.SetEffect(int channel, Ome.Engine.Devices.AudioEffect effect)
+         => PostAudio(() => SetAudioChannelEffect(channel, effect));
+ 
+@@ -75,12 +118,22 @@ public partial class AndroidMain : IAudioDevice
+     // and the engine keep the original bytes, and Godot sees an AGE-compatible first-RIFF copy without CP932 INFO
+     // metadata.
+     private void LoadAudioChannel(int channel, AudioBus bus, AudioClip clip)
++        => SetChannelStream(channel, bus, DecodeClip(clip));
++
++    private void SetChannelStream(int channel, AudioBus bus, AudioStream? stream)
+     {
+         if (AudioChannel(channel) is not { } player) return;
+         _audioChannelPlayIds[channel] = 0;
+         player.Stop();
++        AudioStream? previous = _channelStreams[channel];
+         player.Stream = null;
+         player.Bus = _audioChannelBuses[channel] = AudioBusName(bus);
++        player.Stream = _channelStreams[channel] = stream;
++        ReleaseIfUnused(previous);
++    }
++
++    private AudioStream? DecodeClip(AudioClip clip)
++    {
+         AudioStream? stream = clip.Encoding switch
+         {
+             AudioEncoding.OggVorbis => AudioStreamOggVorbis.LoadFromBuffer(clip.Bytes),
+@@ -88,7 +141,7 @@ public partial class AndroidMain : IAudioDevice
+             _ => AudioStreamWav.LoadFromBuffer(RiffWaveSanitizer.PrepareForGodot(clip.Bytes)),
+         };
+         if (stream == null) GD.Print($"{clip.Encoding} load failed {clip.Name}");
+-        player.Stream = stream;
++        return stream;
+     }
+ 
+     // Godot reads no WMA: the project's FFmpeg library decodes the file whole to 16-bit PCM (AGE 4.72's xWMA voices and
+@@ -125,6 +178,11 @@ public partial class AndroidMain : IAudioDevice
+             case AudioStreamWav wav:
+                 wav.LoopMode = loop ? AudioStreamWav.LoopModeEnum.Forward : AudioStreamWav.LoopModeEnum.Disabled;
+                 if (range is { } over) fromSeconds = ApplyPlayRange(wav, over);
++                else if (loop && wav.LoopEnd <= wav.LoopBegin)
++                {
++                    wav.LoopBegin = 0;
++                    wav.LoopEnd = (int)Math.Round(wav.GetLength() * wav.MixRate);
++                }
+                 break;
+         }
+         player.VolumeDb = volumeDb;
+@@ -172,7 +230,9 @@ public partial class AndroidMain : IAudioDevice
+         player.Stop();
+         player.StreamPaused = false;
+         if (!unload) return;
+-        player.Stream = null;
++        AudioStream? previous = _channelStreams[channel];
++        player.Stream = _channelStreams[channel] = null;
++        ReleaseIfUnused(previous);
+         if (_audioChannelBuses[channel] is { } bus) player.Bus = bus;
+     }
+ 
+@@ -300,6 +360,7 @@ public partial class AndroidMain : IAudioDevice
+     {
+         _audioCommands.Clear();
+         _audioEnded.Clear();
++        foreach (int sound in _keptSounds.Keys.ToArray()) ForgetSound(sound);
+         for (int i = 0; i < AudioChannelCount; i++)
+         {
+             if (_audioChannels[i] is not { } player) continue;
+diff --git a/android/godot/AndroidWindowDevice.cs b/android/godot/AndroidWindowDevice.cs
+index 4a78bf74c172d960206fa3d9b72b45dccf2b103f..3fea7c07ce5443fab8cbfc6af406d00aeb4fb398 100644
+--- a/android/godot/AndroidWindowDevice.cs
++++ b/android/godot/AndroidWindowDevice.cs
+@@ -8,17 +8,14 @@ public partial class AndroidMain : IWindowDevice, ICursorDevice
+ {
+     private SubViewport? _gameViewport;
+     private TextureRect? _gameView;
+-    private TextureRect? _softwareView;
+     private GpuRetainedRenderer? _gpuRenderer;
+     private ReferenceRenderer? _softwareRenderer;
+     private Image? _softwareImage;
+     private ImageTexture? _softwareTexture;
+     private AndroidCanvasRect _canvas;
+-    private bool _preferGpu;
+ 
+     private void SetupGameView(Sys4LogicalCanvas logical, bool preferGpu)
+     {
+-        _preferGpu = preferGpu;
+         var resolution = new Vector2I(logical.Width, logical.Height);
+         _gameViewport = new SubViewport
+         {
+@@ -28,24 +25,30 @@ public partial class AndroidMain : IWindowDevice, ICursorDevice
+             RenderTargetUpdateMode = SubViewport.UpdateMode.Always,
+         };
+         AddChild(_gameViewport);
+-        var stage = new Node2D();
+-        _gameViewport.AddChild(stage);
+-        _softwareImage = Image.CreateEmpty(logical.Width, logical.Height, false, Image.Format.Rgba8);
+-        _softwareTexture = ImageTexture.CreateFromImage(_softwareImage);
+-        _softwareView = new TextureRect
++        // 两种后端都输出到同一个游戏视口，截图不包含悬浮层。
++        Texture2D screen;
++        if (preferGpu)
++        {
++            _gpuRenderer = new GpuRetainedRenderer(_gameViewport, logical.Width, logical.Height);
++            screen = _gpuRenderer.Texture;
++        }
++        else
++        {
++            _softwareRenderer = new ReferenceRenderer(logical);
++            _softwareImage = Image.CreateEmpty(logical.Width, logical.Height, false, Image.Format.Rgba8);
++            screen = _softwareTexture = ImageTexture.CreateFromImage(_softwareImage);
++        }
++        _gameViewport.AddChild(new TextureRect
+         {
+             Size = resolution,
+-            Texture = _softwareTexture,
++            Texture = screen,
+             ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
+             MouseFilter = MouseFilterEnum.Ignore,
+             Material = new ShaderMaterial
+             {
+                 Shader = new Shader { Code = "shader_type canvas_item; render_mode unshaded; void fragment() { COLOR.a = 1.0; }" },
+             },
+-        };
+-        stage.AddChild(_softwareView);
+-        _gpuRenderer = new GpuRetainedRenderer(stage);
+-        _softwareRenderer = new ReferenceRenderer(logical);
++        });
+ 
+         _gameView = new TextureRect
+         {
+@@ -73,10 +76,11 @@ public partial class AndroidMain : IWindowDevice, ICursorDevice
+ 
+     private void PresentFrame(FrameDescription frame)
+     {
+-        bool gpu = _preferGpu && _gpuRenderer!.TryDraw(frame);
+-        _gpuRenderer!.Visible = gpu;
+-        _softwareView!.Visible = !gpu;
+-        if (gpu) return;
++        if (_gpuRenderer != null)
++        {
++            _gpuRenderer.Draw(frame);
++            return;
++        }
+         ReferenceRenderer renderer = _softwareRenderer!;
+         renderer.Draw(frame);
+         _softwareImage!.SetData(renderer.Width, renderer.Height, false, Image.Format.Rgba8, renderer.Pixels);
+@@ -101,7 +105,6 @@ public partial class AndroidMain : IWindowDevice, ICursorDevice
+             _gameViewport.QueueFree();
+             _gameViewport = null;
+         }
+-        _softwareView = null;
+         _softwareTexture?.Dispose();
+         _softwareTexture = null;
+         _softwareImage?.Dispose();
+diff --git a/android/godot/OME.csproj b/android/godot/OME.csproj
+index dba9b8527a6462aeca2e44bee9e1a5c32fd3d27a..401a987818ecee291b88cf5ba8dc9735fc779ebc 100644
+--- a/android/godot/OME.csproj
++++ b/android/godot/OME.csproj
+@@ -13,7 +13,7 @@
+     <ProjectReference Include="../../engine/Ome.Engine.Frontend/Ome.Engine.Frontend.csproj" />
+     <ProjectReference Include="../../engine/Ome.Mods/Ome.Mods.csproj" />
+     <ProjectReference Include="../../engine/Ome.Scripting.Lua/Ome.Scripting.Lua.csproj" />
+-    <Compile Include="$(SharedGodot)/GpuRetainedRenderer.cs;$(SharedGodot)/GodotTextServerGlyphMaskRasterizer.cs;$(SharedGodot)/PortableTextRenderingPolicy.cs;$(SharedGodot)/OmeRuntimeMetadata.cs;$(SharedGodot)/PortJson.cs;$(SharedGodot)/ShellAssets.cs;$(SharedGodot)/Win32VirtualKeyTranslator.cs"
++    <Compile Include="$(SharedGodot)/SharedFontBytes.cs;$(SharedGodot)/GpuRetainedRenderer.cs;$(SharedGodot)/GodotTextServerGlyphMaskRasterizer.cs;$(SharedGodot)/PortableTextRenderingPolicy.cs;$(SharedGodot)/OmeRuntimeMetadata.cs;$(SharedGodot)/PortJson.cs;$(SharedGodot)/ShellAssets.cs;$(SharedGodot)/Win32VirtualKeyTranslator.cs"
+              Link="Shared/%(Filename)%(Extension)" />
+     <EmbeddedResource Include="$(SharedGodot)/assets/NotoSansJP-Regular.otf" LogicalName="OME.Assets.NotoSansJP-Regular.otf" />
+     <EmbeddedResource Include="assets/ome-icon.svg" LogicalName="OME.Assets.ome-icon.svg" />
