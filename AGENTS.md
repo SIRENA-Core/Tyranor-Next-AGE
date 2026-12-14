@@ -20,7 +20,7 @@
 3. **不信任输入边界与沙盒**
    - `AgeRequest.tryParse` 必须校验协议版本号、引擎标识、绝对路径并拒绝 `.`/`..`/控制字符穿越以及指向其他应用 `Android/data` / `Android/obb` 的路径。
    - `AgeSettings.parse` 必须限制 JSON 大小（32 KiB）并规范化全部枚举值。
-   - `AgeRequest.computeGameKey` 公式（`SHA-256("<profileOrTarget>\n<canonicalDir>")`）不得擅自变更，否则将破坏各游戏独立 `ome-data` 与存档隔离目录。
+   - `AgeRequest.computeGameKey` 公式（`SHA-256("<profileOrTarget>\n<canonicalDir>")`）不得擅自变更，否则将影响旧存档匹配。新数据位于各游戏根目录下的 `ome-data/`。
 4. **目录同步、零污染构建与发版自动同步**
    - [`engine/openmaid/profiles.json`](engine/openmaid/profiles.json) 必须与锁定上游 `engine/Ome.Engine/Profiles/*.json` 导出结果字节等价。
    - 构建中间目录（`stage`、`saf-workspace`、`native-ffmpeg`、`dev-debug.keystore`）一律输出到仓库与上游外部目录，确保双方工作区干净。
@@ -45,6 +45,7 @@ javac --release 17 -encoding UTF-8 -d /tmp/age-host-tests \
   engine/openmaid/host-apk/src/main/java/com/tyranor/next/age/AgeCatalog.java \
   engine/openmaid/host-apk/src/main/java/com/tyranor/next/age/AgeSettings.java \
   engine/openmaid/host-apk/src/main/java/com/tyranor/next/age/AgeRequest.java \
+  engine/openmaid/host-apk/src/main/java/com/tyranor/next/age/AgeDataRoot.java \
   engine/openmaid/host-apk/src/test/java/com/tyranor/next/age/AgeHostTests.java
 java -cp /tmp/age-host-tests com.tyranor.next.age.AgeHostTests engine/openmaid/profiles.json
 

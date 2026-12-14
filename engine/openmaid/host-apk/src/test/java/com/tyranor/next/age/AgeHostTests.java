@@ -1,5 +1,6 @@
 package com.tyranor.next.age;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Objects;
@@ -14,6 +15,7 @@ public final class AgeHostTests {
         testRejectsTraversalAndForeignAppData();
         testAcceptsValidRequestAndDerivesGameKey();
         testSettingsParsingAndLaunchJson();
+        testSaveMigration();
         testRepositoryProfilesCatalog(args.length > 0 ? Path.of(args[0]) : null);
         System.out.println("[AgeHostTests] OK: all contract tests passed.");
     }
@@ -128,6 +130,88 @@ public final class AgeHostTests {
         assertTrue(json.contains("\"language\": \"zh-hant\""), "missing language");
         assertTrue(json.contains("\"tynHost\": true"), "missing tynHost");
         assertTrue(json.contains("\"touchControls\": false"), "missing touchControls");
+    }
+
+    private static void testSaveMigration() throws Exception {
+        Path base = Files.createTempDirectory("age-saves").toRealPath();
+        try {
+            Path game = Files.createDirectory(base.resolve("游戏 目录"));
+            Path external = Files.createDirectory(base.resolve("external"));
+            String key = "0123456789abcdef";
+            Path old = external.resolve("games/" + key + "/ome-data");
+            Path root = game.resolve("ome-data");
+            String config = AgeSettings.defaults().toLaunchConfigJson(game.toString(), "ja");
+            Files.createDirectories(old.resolve("SAVE/.ome-recovery/versions/1"));
+            Files.writeString(old.resolve("tyn-launch.json"), config);
+            Files.writeString(old.resolve("SAVE/.ome-recovery/versions/1/manifest.txt"), "snapshot");
+            Files.writeString(old.resolve("SAVE/SAVE00.DAT"), "old");
+            Files.writeString(old.resolve("SAVE/SAVE00.STH"), "thumbnail");
+            Files.writeString(old.resolve("SAVE/RT.BAK"), "backup");
+            Files.writeString(old.resolve("SYS4REG.INI"), "settings");
+            Files.writeString(old.resolve("run.lock"), "stale");
+            Files.createDirectory(old.resolve("diagnostics"));
+
+            Path other = Files.createDirectory(base.resolve("other"));
+            try {
+                AgeDataRoot.prepare(other.toFile(), external.toFile(), key, "moved", false);
+                throw new AssertionError("游戏目录变更后应先确认");
+            } catch (AgeDataRoot.ConfirmationRequired prompt) {
+                assertEquals(old, prompt.source.toPath());
+                assertEquals(other.resolve("ome-data"), prompt.destination.toPath());
+            }
+            AgeDataRoot.prepare(other.toFile(), external.toFile(), key, "moved", true);
+            assertEquals("old", Files.readString(other.resolve("ome-data/SAVE/SAVE00.DAT")));
+            Path link = Files.createSymbolicLink(old.resolve("SAVE/link"), other);
+            expectMigrationFailure(game, external, key);
+            try (var leftovers = Files.list(game)) {
+                assertEquals(0L, leftovers.count());
+            }
+            Files.delete(link);
+            Files.createSymbolicLink(root, other);
+            expectMigrationFailure(game, external, key);
+            Files.delete(root);
+            Files.createDirectory(root);
+            assertEquals(root, AgeDataRoot.prepare(game.toFile(), external.toFile(), key, "new", false).toPath());
+            assertEquals("new", Files.readString(root.resolve("tyn-launch.json")));
+            assertEquals("old", Files.readString(root.resolve("SAVE/SAVE00.DAT")));
+            assertEquals("thumbnail", Files.readString(root.resolve("SAVE/SAVE00.STH")));
+            assertEquals("backup", Files.readString(root.resolve("SAVE/RT.BAK")));
+            assertEquals("snapshot", Files.readString(root.resolve("SAVE/.ome-recovery/versions/1/manifest.txt")));
+            assertEquals("settings", Files.readString(root.resolve("SYS4REG.INI")));
+            assertTrue(!Files.exists(root.resolve("run.lock")), "旧进程锁不应迁移");
+            assertTrue(!Files.exists(root.resolve("diagnostics")), "诊断数据不应迁移");
+
+            Files.writeString(root.resolve("SAVE/SAVE00.DAT"), "new progress");
+            Files.delete(root.resolve("SAVE/SAVE00.STH"));
+            AgeDataRoot.prepare(game.toFile(), external.toFile(), key, "again", false);
+            assertEquals("new progress", Files.readString(root.resolve("SAVE/SAVE00.DAT")));
+            assertTrue(!Files.exists(root.resolve("SAVE/SAVE00.STH")), "已删除的文件不应从旧档复活");
+            assertEquals("old", Files.readString(old.resolve("SAVE/SAVE00.DAT")));
+            assertEquals(config, Files.readString(old.resolve("tyn-launch.json")));
+            assertEquals("again", Files.readString(root.resolve("tyn-launch.json")));
+
+            Path moved = Files.move(game, base.resolve("moved"));
+            AgeDataRoot.prepare(moved.toFile(), null, "abcdef0123456789", "after move", false);
+            assertEquals("new progress", Files.readString(moved.resolve("ome-data/SAVE/SAVE00.DAT")));
+
+            other = Files.createDirectory(base.resolve("fresh"));
+            AgeDataRoot.prepare(other.toFile(), external.toFile(), "abcdef0123456789", "fresh", false);
+            assertEquals("fresh", Files.readString(other.resolve("ome-data/tyn-launch.json")));
+            assertTrue(!Files.exists(other.resolve("ome-data/SAVE")), "新游戏不应读到其他游戏的存档");
+        } finally {
+            try (var paths = Files.walk(base)) {
+                for (Path path : paths.sorted(java.util.Comparator.reverseOrder()).toList()) Files.delete(path);
+            }
+        }
+    }
+
+    private static void expectMigrationFailure(Path game, Path external, String key) throws Exception {
+        try {
+            AgeDataRoot.prepare(game.toFile(), external.toFile(), key, "ignored", false);
+            throw new AssertionError("不安全的迁移应被拒绝");
+        } catch (IOException expected) {
+            assertTrue(!Files.exists(game.resolve("ome-data/tyn-launch.json")), "迁移失败时不应发布配置");
+        }
     }
 
     private static void testRepositoryProfilesCatalog(Path profilesPath) throws Exception {

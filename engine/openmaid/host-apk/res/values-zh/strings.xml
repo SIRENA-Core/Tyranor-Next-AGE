@@ -3,8 +3,9 @@
   <string name="tyn_app_name">Tyranor Next · AGE</string>
   <string name="tyn_err_title">无法启动 AGE 游戏</string>
   <string name="tyn_err_invalid_request">启动参数无效：%1$s</string>
-  <string name="tyn_err_storage_permission">需要授予「所有文件访问」权限，才能直接读取外置存储中的游戏目录。授权后将自动继续启动。</string>
+  <string name="tyn_err_storage_permission">需要存储权限才能读取游戏并在游戏目录内写入存档。Android 11 及以上请授予「所有文件访问」权限。</string>
   <string name="tyn_err_open_failed">准备游戏运行环境失败：%1$s</string>
   <string name="tyn_btn_grant_permission">前往授权</string>
   <string name="tyn_btn_close">关闭</string>
+  <string name="tyn_confirm_migration">无法核对旧存档对应的游戏目录。请确认是同一款游戏后再复制。\n\n来源 %1$s\n目标 %2$s</string>
 </resources>

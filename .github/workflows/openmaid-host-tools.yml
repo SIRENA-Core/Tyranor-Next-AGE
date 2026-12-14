@@ -50,6 +50,7 @@ jobs:
             engine/openmaid/host-apk/src/main/java/com/tyranor/next/age/AgeCatalog.java \
             engine/openmaid/host-apk/src/main/java/com/tyranor/next/age/AgeSettings.java \
             engine/openmaid/host-apk/src/main/java/com/tyranor/next/age/AgeRequest.java \
+            engine/openmaid/host-apk/src/main/java/com/tyranor/next/age/AgeDataRoot.java \
             engine/openmaid/host-apk/src/test/java/com/tyranor/next/age/AgeHostTests.java
           java -cp "${{ runner.temp }}/host-tests" com.tyranor.next.age.AgeHostTests engine/openmaid/profiles.json
 

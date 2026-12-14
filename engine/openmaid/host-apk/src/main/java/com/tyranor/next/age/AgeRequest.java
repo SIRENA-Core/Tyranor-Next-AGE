@@ -224,7 +224,7 @@ public final class AgeRequest {
         return normalized;
     }
 
-    private static boolean isPrivateForeignAppDataPath(String normalized) {
+    static boolean isPrivateForeignAppDataPath(String normalized) {
         String lower = normalized.toLowerCase(Locale.ROOT).replace('\\', '/');
         if (!lower.contains("/android/data/") && !lower.contains("/android/obb/")) {
             return false;

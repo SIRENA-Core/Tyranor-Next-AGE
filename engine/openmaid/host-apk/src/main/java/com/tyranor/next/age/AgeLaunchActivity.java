@@ -1,8 +1,10 @@
 package com.tyranor.next.age;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -13,15 +15,18 @@ import com.godot.game.R;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 
 /**
  * 唯一向外部导出的显式启动入口（无桌面启动图标），校验参数并准备独立运行目录后拉起 :game 进程。
  */
 public final class AgeLaunchActivity extends Activity {
+    private static final Executor STORAGE = Executors.newSingleThreadExecutor();
+    private static final int REQUEST_WRITE = 1;
     private AgeRequest pendingRequest;
     private boolean askedStoragePermission;
 
@@ -35,6 +40,7 @@ public final class AgeLaunchActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        pendingRequest = null;
         askedStoragePermission = false;
         handleIntent(intent);
     }
@@ -45,8 +51,9 @@ public final class AgeLaunchActivity extends Activity {
         if (pendingRequest != null && hasStorageAccess()) {
             AgeRequest ready = pendingRequest;
             pendingRequest = null;
-            startGameProcess(ready);
+            startGameProcess(ready, false);
         } else if (askedStoragePermission && pendingRequest != null) {
+            pendingRequest = null;
             showErrorAndFinish(getString(R.string.tyn_err_storage_permission));
         }
     }
@@ -67,19 +74,27 @@ public final class AgeLaunchActivity extends Activity {
         }
 
         AgeRequest.RawInput raw = readRawInput(intent);
-        AgeRequest.ParseResult parsed = AgeRequest.tryParse(raw, catalog, path -> new File(path).isDirectory());
+        // 未授权时不能用 isDirectory 判断游戏是否存在，准备数据目录前会再次校验真实路径。
+        boolean hasAccess = hasStorageAccess();
+        AgeRequest.ParseResult parsed = AgeRequest.tryParse(raw, catalog,
+            path -> !hasAccess || new File(path).isDirectory());
         if (!parsed.isOk()) {
             showErrorAndFinish(getString(R.string.tyn_err_invalid_request, parsed.error));
             return;
         }
 
-        if (!hasStorageAccess()) {
+        if (!hasAccess) {
             pendingRequest = parsed.request;
-            showStoragePermissionPrompt();
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R
+                    && !shouldShowRequestPermissionRationale(Manifest.permission.WRITE_EXTERNAL_STORAGE)) {
+                requestPermissions(new String[] {Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQUEST_WRITE);
+            } else {
+                showStoragePermissionPrompt(Build.VERSION.SDK_INT >= Build.VERSION_CODES.R);
+            }
             return;
         }
 
-        startGameProcess(parsed.request);
+        startGameProcess(parsed.request, false);
     }
 
     private static AgeRequest.RawInput readRawInput(Intent intent) {
@@ -112,11 +127,11 @@ public final class AgeLaunchActivity extends Activity {
         }
     }
 
-    private static boolean hasStorageAccess() {
+    private boolean hasStorageAccess() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             return Environment.isExternalStorageManager();
         }
-        return true;
+        return checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
     }
 
     private AgeCatalog loadCatalogFromAssets() throws IOException {
@@ -131,21 +146,44 @@ public final class AgeLaunchActivity extends Activity {
         }
     }
 
-    private void startGameProcess(AgeRequest request) {
+    private void startGameProcess(AgeRequest request, boolean confirmed) {
+        Intent source = getIntent();
+        STORAGE.execute(() -> {
+            try {
+                File game = new File(request.gameDir).getCanonicalFile();
+                File privateDir = getDataDir().getCanonicalFile();
+                if (!game.isDirectory() || AgeRequest.isPrivateForeignAppDataPath(game.getPath())
+                        || game.getPath().startsWith(privateDir.getPath() + File.separator)
+                        || game.equals(privateDir)) {
+                    throw new IOException("Invalid game directory: " + game);
+                }
+                String config = request.settings.toLaunchConfigJson(request.gameDir, request.locale);
+                File dataRoot = AgeDataRoot.prepare(game, getExternalFilesDir(null), request.gameKey, config, confirmed);
+                runOnUiThread(() -> {
+                    if (source == getIntent() && !isFinishing() && !isDestroyed()) launchGame(request, dataRoot);
+                });
+            } catch (AgeDataRoot.ConfirmationRequired prompt) {
+                runOnUiThread(() -> {
+                    if (source != getIntent() || isFinishing() || isDestroyed()) return;
+                    new AlertDialog.Builder(this)
+                        .setMessage(getString(R.string.tyn_confirm_migration, prompt.source, prompt.destination))
+                        .setPositiveButton(android.R.string.ok, (dialog, which) -> {
+                            if (source == getIntent()) startGameProcess(request, true);
+                        })
+                        .setNegativeButton(android.R.string.cancel, (dialog, which) -> finish())
+                        .setOnCancelListener(dialog -> finish())
+                        .show();
+                });
+            } catch (Exception ex) {
+                runOnUiThread(() -> {
+                    if (source == getIntent()) showErrorAndFinish(getString(R.string.tyn_err_open_failed, ex.getMessage()));
+                });
+            }
+        });
+    }
+
+    private void launchGame(AgeRequest request, File dataRoot) {
         try {
-            File externalRoot = getExternalFilesDir(null);
-            if (externalRoot == null) {
-                throw new IOException("External app files directory unavailable.");
-            }
-            File dataRoot = new File(new File(new File(externalRoot, "games"), request.gameKey), "ome-data");
-            if (!dataRoot.isDirectory() && !dataRoot.mkdirs()) {
-                throw new IOException("Cannot create data root: " + dataRoot.getAbsolutePath());
-            }
-
-            File launchConfigFile = new File(dataRoot, "tyn-launch.json");
-            String configJson = request.settings.toLaunchConfigJson(request.gameDir, request.locale);
-            writeAtomically(launchConfigFile, configJson.getBytes(StandardCharsets.UTF_8));
-
             Intent launch = new Intent(this, TyranorAgeActivity.class);
             launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
             launch.putExtra(AgeContract.INTERNAL_GAME_DIR, request.gameDir);
@@ -166,21 +204,19 @@ public final class AgeLaunchActivity extends Activity {
         }
     }
 
-    private static void writeAtomically(File target, byte[] bytes) throws IOException {
-        File tmp = new File(target.getParentFile(), target.getName() + ".tmp");
-        try (FileOutputStream out = new FileOutputStream(tmp)) {
-            out.write(bytes);
-            out.getFD().sync();
-        }
-        if (target.exists() && !target.delete()) {
-            throw new IOException("Cannot replace " + target.getName());
-        }
-        if (!tmp.renameTo(target)) {
-            throw new IOException("Cannot publish " + target.getName());
+    @Override
+    public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(code, permissions, results);
+        if (code != REQUEST_WRITE || pendingRequest == null || hasStorageAccess()) return;
+        if (!shouldShowRequestPermissionRationale(Manifest.permission.WRITE_EXTERNAL_STORAGE)) {
+            showStoragePermissionPrompt(true);
+        } else {
+            pendingRequest = null;
+            showErrorAndFinish(getString(R.string.tyn_err_storage_permission));
         }
     }
 
-    private void showStoragePermissionPrompt() {
+    private void showStoragePermissionPrompt(boolean openSettings) {
         if (isFinishing() || isDestroyed()) {
             return;
         }
@@ -189,9 +225,15 @@ public final class AgeLaunchActivity extends Activity {
             .setMessage(R.string.tyn_err_storage_permission)
             .setCancelable(false)
             .setPositiveButton(R.string.tyn_btn_grant_permission, (dialog, which) -> {
+                if (!openSettings) {
+                    requestPermissions(new String[] {Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQUEST_WRITE);
+                    return;
+                }
                 askedStoragePermission = true;
                 Intent permIntent = new Intent(
-                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                        ? Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION
+                        : Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                     Uri.parse("package:" + getPackageName())
                 );
                 startActivity(permIntent);

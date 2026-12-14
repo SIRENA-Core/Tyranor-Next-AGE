@@ -127,7 +127,7 @@ public final class AgeSettings {
         throw new IllegalArgumentException("Expected boolean value, got: " + value);
     }
 
-    private static Map<String, String> parseFlatObject(String json) {
+    static Map<String, String> parseFlatObject(String json) {
         Map<String, String> out = new LinkedHashMap<>();
         Matcher matcher = ENTRY_PATTERN.matcher(json);
         while (matcher.find()) {
