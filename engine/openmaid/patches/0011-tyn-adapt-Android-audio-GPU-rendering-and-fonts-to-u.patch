@@ -5,7 +5,7 @@ Subject: [PATCH] tyn: adapt Android audio, GPU rendering and fonts to upstream
 
 
 diff --git a/android/godot/AndroidAudioDevice.cs b/android/godot/AndroidAudioDevice.cs
-index edf30170dc80835961ad9bf6ad709c534e4c48af..9ec06901265f7d6a3671d8a455d8cc46b5882972 100644
+index edf30170dc80835961ad9bf6ad709c534e4c48af..345fc3bfbc53bd8edfacd3304cb7ac29f4f091a0 100644
 --- a/android/godot/AndroidAudioDevice.cs
 +++ b/android/godot/AndroidAudioDevice.cs
 @@ -41,6 +41,49 @@ public partial class AndroidMain : IAudioDevice
@@ -58,7 +58,7 @@ index edf30170dc80835961ad9bf6ad709c534e4c48af..9ec06901265f7d6a3671d8a455d8cc46
      void IAudioDevice.SetEffect(int channel, Ome.Engine.Devices.AudioEffect effect)
          => PostAudio(() => SetAudioChannelEffect(channel, effect));
  
-@@ -75,12 +118,22 @@ public partial class AndroidMain : IAudioDevice
+@@ -75,20 +118,38 @@ public partial class AndroidMain : IAudioDevice
      // and the engine keep the original bytes, and Godot sees an AGE-compatible first-RIFF copy without CP932 INFO
      // metadata.
      private void LoadAudioChannel(int channel, AudioBus bus, AudioClip clip)
@@ -76,13 +76,22 @@ index edf30170dc80835961ad9bf6ad709c534e4c48af..9ec06901265f7d6a3671d8a455d8cc46
 +        ReleaseIfUnused(previous);
 +    }
 +
++    // A wave's load options, none. Godot's binding makes a new dictionary for a load that leaves them out, and nothing
++    // holds it across the call: a collection during the decode finalizes it, Godot's loader then reads its options out
++    // of freed memory, and the process dies of an access violation (about one release start in fifty, at the title's
++    // first sounds). This one lives as long as the process. Every wave load passes it.
++    private static readonly Godot.Collections.Dictionary NoWaveOptions = new();
++
++    private static AudioStreamWav? LoadWave(byte[] riff) => AudioStreamWav.LoadFromBuffer(riff, NoWaveOptions);
++
 +    private AudioStream? DecodeClip(AudioClip clip)
 +    {
          AudioStream? stream = clip.Encoding switch
          {
              AudioEncoding.OggVorbis => AudioStreamOggVorbis.LoadFromBuffer(clip.Bytes),
-@@ -88,7 +141,7 @@ public partial class AndroidMain : IAudioDevice
-             _ => AudioStreamWav.LoadFromBuffer(RiffWaveSanitizer.PrepareForGodot(clip.Bytes)),
+             AudioEncoding.Wma => DecodedWma(clip),
+-            _ => AudioStreamWav.LoadFromBuffer(RiffWaveSanitizer.PrepareForGodot(clip.Bytes)),
++            _ => LoadWave(RiffWaveSanitizer.PrepareForGodot(clip.Bytes)),
          };
          if (stream == null) GD.Print($"{clip.Encoding} load failed {clip.Name}");
 -        player.Stream = stream;
@@ -90,19 +99,57 @@ index edf30170dc80835961ad9bf6ad709c534e4c48af..9ec06901265f7d6a3671d8a455d8cc46
      }
  
      // Godot reads no WMA: the project's FFmpeg library decodes the file whole to 16-bit PCM (AGE 4.72's xWMA voices and
-@@ -125,6 +178,11 @@ public partial class AndroidMain : IAudioDevice
+@@ -125,6 +186,7 @@ public partial class AndroidMain : IAudioDevice
              case AudioStreamWav wav:
                  wav.LoopMode = loop ? AudioStreamWav.LoopModeEnum.Forward : AudioStreamWav.LoopModeEnum.Disabled;
                  if (range is { } over) fromSeconds = ApplyPlayRange(wav, over);
-+                else if (loop && wav.LoopEnd <= wav.LoopBegin)
-+                {
-+                    wav.LoopBegin = 0;
-+                    wav.LoopEnd = (int)Math.Round(wav.GetLength() * wav.MixRate);
-+                }
++                else if (loop) LoopWholeWave(wav);
                  break;
          }
          player.VolumeDb = volumeDb;
-@@ -172,7 +230,9 @@ public partial class AndroidMain : IAudioDevice
+@@ -135,6 +197,27 @@ public partial class AndroidMain : IAudioDevice
+         _audioChannelPlayIds[channel] = playId;
+     }
+ 
++    // A wave that loops with no play range loops its whole data, as native's looping plays do (DirectSound's looping
++    // buffer, XAudio2's whole buffer). Godot loops a wave between its loop points, and neither a file without loop
++    // points nor a decoded xWMA track has any: both stay at 0, and Godot ends a looping play between 0 and 0 at once,
++    // in silence (封緘のグラセスタ's title track, an xWMA file). A wave whose file gave it loop points keeps them.
++    private static void LoopWholeWave(AudioStreamWav wav)
++    {
++        if (wav.LoopEnd > wav.LoopBegin) return;
++        SetWaveLoop(wav, (long)Math.Round(wav.GetLength() * wav.MixRate), 0, 0);
++    }
++
++    // Godot decodes the loop end itself. A forward loop needs two distinct frames.
++    private static void SetWaveLoop(AudioStreamWav wav, long frames, long begin, long length)
++    {
++        long last = Math.Max(0, frames - 1);
++        long end = length == 0 ? last : Math.Min(last, begin + length);
++        if (end <= begin) (begin, end) = (0, last);
++        wav.LoopBegin = (int)begin;
++        wav.LoopEnd = (int)end;
++        if (frames < 2) wav.LoopMode = AudioStreamWav.LoopModeEnum.Disabled;
++    }
++
+     // AGE 4.72's play range (xa2info_stream_begin_with_loop_points@0x53dbb0): the first pass starts at its start, and a
+     // loop runs from the loop's start to its end, a length of 0 at the data's end. Native counts in bytes,
+     // ms × nAvgBytesPerSec / 1000, and zeroes a position past the data; the port counts in frames. The first pass ends
+@@ -148,12 +231,7 @@ public partial class AndroidMain : IAudioDevice
+             long at = (long)Math.Max(ms, 0) * (long)rate / 1000;
+             return at <= frames ? at : 0;
+         }
+-        long loopBegin = Frames(range.LoopStartMs);
+-        long loopLength = Frames(range.LoopLengthMs);
+-        long loopEnd = loopLength == 0 ? frames : Math.Min(frames, loopBegin + loopLength);
+-        if (loopEnd <= loopBegin) (loopBegin, loopEnd) = (0, frames);
+-        wav.LoopBegin = (int)loopBegin;
+-        wav.LoopEnd = (int)loopEnd;
++        SetWaveLoop(wav, frames, Frames(range.LoopStartMs), Frames(range.LoopLengthMs));
+         return (float)(Frames(range.StartMs) / rate);
+     }
+ 
+@@ -172,7 +250,9 @@ public partial class AndroidMain : IAudioDevice
          player.Stop();
          player.StreamPaused = false;
          if (!unload) return;
@@ -113,7 +160,7 @@ index edf30170dc80835961ad9bf6ad709c534e4c48af..9ec06901265f7d6a3671d8a455d8cc46
          if (_audioChannelBuses[channel] is { } bus) player.Bus = bus;
      }
  
-@@ -300,6 +360,7 @@ public partial class AndroidMain : IAudioDevice
+@@ -300,6 +380,7 @@ public partial class AndroidMain : IAudioDevice
      {
          _audioCommands.Clear();
          _audioEnded.Clear();

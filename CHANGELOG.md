@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+## v1.2.1
+
+- 修复 WAV 音频循环回环越界闪退（同步上游 [OpenMaidEngine PR #6](https://github.com/OpenMaid/OpenMaidEngine/pull/6) 的 `SetWaveLoop` 修法）：将 `LoopWholeWave` 与 `ApplyPlayRange` 的 `AudioStreamWav.LoopEnd` 上界限制为 `frames - 1`，并在不足 2 帧时关闭前向循环，修复《封缄之都古拉塞斯塔》等作品在 Android 15 上音频回环崩溃的问题。
+- 同步上游 `731e1938`：为 `AudioStreamWav.LoadFromBuffer` 传入进程级静态选项字典 `NoWaveOptions`，避免解码期间临时选项字典被 GC 回收导致的偶发崩溃。
+
 ## v1.2.0
 
 - 同步 OpenMaidEngine `develop` 至 [`31bd942017dc`](https://github.com/OpenMaid/OpenMaidEngine/commit/31bd942017dc954804cf2ecc17d885ead4d2213e)，刷新内嵌游戏识别目录，适配音频缓存、GPU 渲染和共享字体接口。
