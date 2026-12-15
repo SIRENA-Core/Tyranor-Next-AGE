@@ -1,145 +1,155 @@
-# Tyranor-Next-AGE
+# Tyranor Next · AGE
 
-为 [`Tyranor-Next`](https://github.com/SIRENA-Core/Tyranor-Next) 提供 **AliceSoft System 4 / AGE**（[`OpenMaid/OpenMaidEngine`](https://github.com/OpenMaid/OpenMaidEngine)）Android 外置宿主 APK、Android 移植补丁系列与上游同步构建工具链。
+[Tyranor Next](https://github.com/SIRENA-Core/Tyranor-Next) 的 **AliceSoft System 4 / AGE 引擎外置宿主**：独立的 Android APK，由 Tyranor Next 通过 Intent 显式启动，运行基于 AGE 引擎的视觉小说与 RPG 作品。
 
-## 仓库结构
+引擎核心来自开源项目 [OpenMaid/OpenMaidEngine](https://github.com/OpenMaid/OpenMaidEngine)（MIT 许可）。构建输入 = 锁定的上游提交 + 本仓库的补丁系列（[`engine/openmaid/patches/`](engine/openmaid/patches/README.md)）+ 宿主入口叠加层（[`engine/openmaid/host-apk/`](engine/openmaid/host-apk/README.md)）。
 
-```text
-Tyranor-Next-AGE/
-├── engine/openmaid/
-│   ├── source-lock.json          # 锁定 OpenMaidEngine 上游提交、补丁 SHA-256 与宿主清单契约
-│   ├── profiles.json             # 从上游 Profiles/*.json 导出的游戏识别清单（13 个内置 Profile）
-│   ├── patches/                  # 上游补丁系列（series 与 .patch 文件，含完整 Android 实现）
-│   └── host-apk/                 # Tyranor-Next 显式启动入口、Manifest、设置解析与 JVM 契约单测
-├── tools/openmaid/               # 校验、补丁导出/应用、目录生成、上游同步、Manifest 检查与 APK 构建
-├── .github/workflows/            # 工具与补丁 CI、按需上游同步 PR 与 Release 自动同步发版
-├── LICENSE / NOTICE.md           # MIT 开源许可与第三方组件声明（含 FFmpeg LGPL / Noto Sans JP OFL）
-└── AGENTS.md                     # AI / 协作者开发与验证规范
-```
+| | |
+| --- | --- |
+| 下载 | [`Tyranor-Next-AGE.apk`](../../releases/latest/download/Tyranor-Next-AGE.apk)（固定地址，Tyranor Next 直接使用）；历史版本见 [Releases](../../releases)（标签 `v<版本>`） |
+| 系统要求 | `arm64-v8a` / `x86_64`，Android 7.0（API 24）及以上，支持 OpenGL ES 3.0+ |
+| 引擎来源 | 锁定上游提交 [`31bd942017dc`](https://github.com/OpenMaid/OpenMaidEngine/tree/31bd942017dc954804cf2ecc17d885ead4d2213e)（`v0.14.1`）+ 11 个补丁，见 [`source-lock.json`](engine/openmaid/source-lock.json) |
+| 变更记录 | [`CHANGELOG.md`](CHANGELOG.md) |
 
-## 上游同步与补丁规则
+## 仓库规则
 
-- **不拷贝上游源码**：本仓库不包含 `OpenMaidEngine` 源码，而是通过 [`engine/openmaid/source-lock.json`](engine/openmaid/source-lock.json) 锁定上游 `develop` 提交（当前为 [`31bd942017dc`](https://github.com/OpenMaid/OpenMaidEngine/tree/31bd942017dc954804cf2ecc17d885ead4d2213e)，最近标签 `v0.14.1`，MIT 协议）。
-- **所有引擎与 Android 运行时新增/修改均以补丁维护**：当前全部 Android 实现（独立 `android/hosting`、`android/godot` 运行时、中英双语悬浮快捷栏/菜单/弹窗 UI、可自定义虚拟按键、双 ABI FFmpeg 构建脚本、Godot SAF 插件、GBK/`ome-text` 汉化适配、断电存档容灾与 226 项专项单测）均以 `git format-patch` 补丁系列保存在 [`engine/openmaid/patches/`](engine/openmaid/patches/README.md)，每份补丁记录 SHA-256 于 `source-lock.json`。
-- **发版自动同步上游**：推送 `v*` 标签或通过 `Build OpenMaid Host APK` 工作流传入 `release_tag` 触发发版时，会自动调用 [`tools/openmaid/sync-upstream.py`](tools/openmaid/sync-upstream.py) 拉取 `OpenMaidEngine` 最新提交、重放补丁系列、刷新 `profiles.json` 与 `source-lock.json` 并发布 [`Tyranor-Next-AGE.apk`](../../releases/latest/download/Tyranor-Next-AGE.apk)。
+- **上游代码只能以补丁形式修改**：本仓库不拷入、也不直接修改 `OpenMaidEngine` 源码；Android 运行时与引擎适配仅以 `git format-patch` 补丁系列保存在 [`engine/openmaid/patches/`](engine/openmaid/patches/README.md)，由脚本导出并记录 SHA-256，不手改。
+- **补丁分层清晰**：`0006`–`0009` 为对齐上游 [OpenMaidEngine PR #5](https://github.com/OpenMaid/OpenMaidEngine/pull/5) 的通用 Android 运行时（不含 TYN 专属内容），`0010` 为唯一的 TYN 专属补丁，`0011` 为上游音频/渲染/字体接口适配。
+- 宿主入口、Manifest 契约、构建校验脚本与文档（`engine/openmaid/host-apk/`、`tools/openmaid/`、`docs/` 等）可直接修改。
+- 上游桌面端 `P3 / M3` 引擎支持与 Android 宿主实测严格分开。能启动或进入标题画面，不代表整部游戏完整可用。
 
-## 与 Tyranor-Next 的启动契约
+完整开发规范见 [`AGENTS.md`](AGENTS.md)。
 
-宿主不注册桌面启动器入口（无 `LAUNCHER` / `MAIN`），仅暴露供 `Tyranor-Next` 显式拉起的组件并在独立的 `:game` 进程中运行游戏：
+## 使用
+
+1. 在 Tyranor Next 的引擎页选择 AGE 跳转下载，或直接下载上面的 `Tyranor-Next-AGE.apk` 安装。
+2. 将游戏完整目录放在手机存储中（需包含 `SYS4INI.BIN` 与对应的 `.alf` 等游戏文件，不要放在其他应用的 `Android/data` 或 `Android/obb` 下）。
+3. 在 Tyranor Next 中添加游戏目录并扫描，点击识别出的 AGE 游戏启动。宿主**没有桌面图标**；首次启动按提示授予存储权限（Android 11 及以上为「所有文件访问」）。
+
+宿主会在游戏根目录下创建 `ome-data/` 保存存档与运行配置，不会修改原游戏资源文件。
+
+## 中文与汉化支持
+
+不同汉化版本的实现方式不同，在 Android 宿主上的表现如下：
+
+| 汉化形态 | 宿主处理方式 | 注意事项 |
+| --- | --- | --- |
+| 内置 GBK 脚本汉化（原地修改脚本文本） | 默认 `chineseText: "auto"` 自动检测 GBK 字节并在绘制阶段解码，保持原始脚本字节与存档兼容 | 若自动检测误判，可在设置中将 `chineseText` 设为 `"on"` 或 `"off"` |
+| 外部文本包 `ome-text/` | 将文本包放在游戏目录旁的 `ome-text/<tag>/*.toml`，设置 `language`（如 `zh-hans`、`zh-hant`）或跟随系统语言 | 可与日文原版并存，无需修改原游戏封包 |
+| 伪装 `.AGF` 的 BMP 汉化贴图 | 部分汉化版将界面图片替换为 BMP 并保留 `.AGF` 扩展名；开启设置项 `allowBmpAsAgf`（`true`）后可加载 | 默认关闭；界面图片未显示汉化贴图时可开启此项排查 |
+| 基于 Win32 DLL 的外挂汉化（如 `ZodGame.DLL`） | Android 端无法加载 Windows DLL，自动回退原版日文脚本运行 | 需改用内嵌脚本汉化或 `ome-text/` 外部文本包以显示中文 |
+
+## 存档、数据与旧版迁移
+
+宿主将 `<游戏目录>/ome-data/` 作为运行数据根（`--data-root`）：
+
+- **存档位置**：通常在 `ome-data/SAVE/`，具体子目录由游戏的 `SAVEPATH` 与 `REGFILEPATH` 决定。移动或备份游戏时请保留整个 `ome-data/`。同一游戏目录下的不同启动配置共用该目录。
+- **运行配置**：启动配置写入 `ome-data/tyn-launch.json`；每款游戏的悬浮栏与虚拟按键布局保存在 `ome-data/android-overlay.json`；诊断输出位于 `ome-data/diagnostics/`。
+- **断电与强杀恢复**：存档目录内的 `.ome-recovery/` 会在写入时保留最近 5 份带校验清单的完整快照；若主存档在强杀或异常退出中损坏，优先按原生 `.BAK` 恢复，其次从最近完整快照恢复，并将损坏文件隔离为 `.unreadable-*` 而非直接删除。
+- **从旧版宿主（`v1.1.0` 及以前）自动迁移**：
+  - 首次启动且 `<游戏目录>/ome-data/` 不存在或为空时，宿主按 `gameKey` 查找旧路径 `<ExternalFilesDir>/games/<gameKey>/ome-data/`，复制存档、恢复快照与设置，同时保留旧目录原件（跳过 `tyn-launch.json`、`diagnostics` 与 `run.lock`）。
+  - 若旧配置无法确认对应的原游戏路径，会弹窗请玩家确认后再复制。
+  - 若目标 `ome-data/` 已有内容，宿主直接使用现有数据，不合并旧档。若升级前已移动游戏目录导致 `gameKey` 变化，请在游戏关闭时将旧目录内容手动备份并复制到空的 `<游戏目录>/ome-data/`。
+
+## 游戏内悬浮快捷栏与虚拟按键
+
+- **快捷栏**：左侧提供「右键 / 历史 / 菜单 / 设置」，右侧提供「自动 / 快进 / 截图 / 按键 / 隐藏」，激活状态会高亮显示。点击「隐藏」会收起全部悬浮控件，仅在右上角保留「···」小把手用于恢复。界面语言默认跟随启动配置 `language`（中文或英文），未指定时跟随系统，也可在游戏菜单中切换。
+- **虚拟按键**：默认关闭，以免遮挡纯剧情画面；可通过快捷栏「按键」或「设置」开启。开启后快捷栏自动切换为顶部紧凑排列并避开刘海/挖孔区域。按键发送 AGE 引擎识别的 Win32 键盘键，对各作通用：八方向键、`Z` 决定、`X` 取消、`C` 按住快进、`Shift` 特殊、`PgUp`/`PgDn` 前后切换、`Tab` / `Q` / `Space` 副键。支持按住、多指同按与滑动换键；弹窗、切后台、隐藏或进入编辑模式时会自动松开所有按键，防止卡键。
+- **自定义布局**：在「设置 → 自定义按键布局」中可拖动位置、缩放大小、增删按键或方向键、改键（含 `Enter` / `Esc` / `Backspace` / `Ctrl`），支持保存、取消或恢复默认。编辑模式下脚本暂停且不接收输入（正在播放的动画会继续）。坐标按屏幕比例保存到 `ome-data/android-overlay.json`，更换分辨率不会越界，文件损坏时回退默认布局。
+- **按键通道说明**：游戏内自带的「ボタン設定」修改的是手柄按键到逻辑动作的映射（op `0x107`），而键盘键由脚本固定（op `0x10c`）且游戏会直接轮询键盘（op `0x10e`）；Android 端目前不转发手柄输入，因此虚拟按键统一走键盘通道。
+
+## 支持的游戏
+
+Tyranor Next 根据游戏目录中的 `SYS4INI.BIN`（不区分大小写，CP932 头）匹配 [`engine/openmaid/profiles.json`](engine/openmaid/profiles.json) 中的 13 个内置 Profile；未命中内置列表但同目录存在 `S4IC` 头 `SYS4INI.BIN` 与 `.alf` 封包的 AGE 作品，也可由 Tyranor Next 识别并尝试以通用路径运行。
+
+下表严格区分**上游引擎支持**与**Android 宿主实测**，结论仅适用于列出的版本与实测范围：
+
+- **未验证**：缺少该作品在 Android 宿主上的完整实测记录（即使上游桌面端已达 `P3 / M3`）。
+- **实验**：仅在 Android 宿主上验证了资源识别、启动或进入标题画面。
+- **部分**：已在 Android 宿主上验证游戏内实际游玩流程，但仍有功能、语言形态、机型或路线未覆盖，或存在已知限制。
+- **完整**：在声明的版本、语言与设备范围内，原版适用组件（UI、文字、动画、热区、战斗/专属玩法、存读档与重启恢复）均已逐项核对通过。
+
+### Android 端实测记录（5 部）
+
+| 作品（中文 / 英文 / 日文）与实测版本 | Profile ID | 宿主实测等级 | 已验证范围 | 已知限制与未测项目 |
+| --- | --- | --- | --- | --- |
+| 神采炼金大师 / Kamidori Alchemy Meister / 神採りアルケミーマイスター<br>内置 GBK 汉化版（具体发行版本号与汉化组名未登记） | `kamidori` | **部分** | 在 MuMu Android 12 与 `arm64-v8a` 真机通过 TYN 联动验证：SAF 扫描与目录入库、拉起、Logo/OP 视频、标题与开新游戏、内置 GBK 汉化渲染、中文悬浮栏与菜单/截图、立绘/工坊/系统菜单切换、手动存档（`SAVE00.DAT` / `SAVE00.STH` / `RT.DAT` / `SAVE.DAT`）、强杀冷重启读档与退出返回 TYN | 未完成全路线、完整战斗与全组件逐项核对；日文原版与 `ome-text/` 形态未在 Android 端单独留档 |
+| 魔导巧壳 ～暗之月女神在导国咏唱～ / Madou Koukaku / 魔導巧殻 ～闇の月女神は導国で詠う～<br>日文原版 v1.03（含 Win32 `ZodGame.DLL` V3 外挂汉化回退测试） | `koukaku` | **部分** | 在 MuMu Android 12 通过 TYN 联动验证：SAF 扫描入库、拉起、Logo/OP 视频、标题与开新游戏、事件 CG 与立绘 Cut-in、对话推进、环形右键菜单及退出返回 TYN | Win32 `ZodGame.DLL` 外挂汉化在 Android 端自动回退日文原版 v1.03；未记录真机测试、策略/战斗流程、存读档冷启及 `ome-text/` 中文实测 |
+| 创刻的动脉 / Soukoku no Arterial / 創刻のアテリアル<br>日文原版、内置 GBK 汉化（`chs-arterial`，具体版本号与汉化组名未登记）、外部 `ome-text/` 文本包 | `arterial` | **部分** | 在 MuMu Android 12（`1024×576`）验证三种版本多目录并存隔离、`LOGO.MPG` / `OP.MPG` / `PRO.MPG` 播放与跳过、中/日文对话、历史记录、环形菜单、状态界面、工具栏隐藏/恢复、存档写入与跨版本读档（`SAVE00.DAT`） | 未记录真机测试、完整卡牌战斗流程、全路线及 TYN 扫描联动记录 |
+| 战女神 ZERO / Ikusa Megami ZERO / 戦女神ZERO<br>实测版本与语言形态未在记录中登记 | `bg0` | **部分** | 在 MuMu Android 12（`800×600`）验证 `LOGO.AGF` / `OP.AGF` 与战斗特效 `.AGF` 音视频、标题、对话与自动推进、历史记录、地图操作、完整战斗与战后结算、SAF 授权、断电/强杀存档恢复及读写（`SAVE.DAT` / `RT.DAT` / `SAVE00.DAT` / `SAVE00.STH`） | 未记录真机测试、具体发行版本与汉化形态、全路线及 TYN 扫描联动记录 |
+| 战女神 VERITA / Ikusa Megami VERITA / 戦女神VERITA<br>实测版本与语言形态未在记录中登记 | `verita` | **部分** | 在 MuMu Android 12（`1024×576`）验证 `LOGO.AGF` / `OP.AGF` 播放与跳过/重播、标题、开新游戏、对话推进、历史记录、环形右键菜单、存读档确认与恢复、工具栏隐藏及退出确认 | 未记录真机测试、具体发行版本与汉化形态、战斗流程、全路线及 TYN 扫描联动记录 |
+
+### 全部 13 部内置 Profile 总表（上游 `P3 / M3` 与 Android 状态对照）
+
+上游 `OpenMaidEngine`（当前锁定 [`31bd942017dc`](https://github.com/OpenMaid/OpenMaidEngine/tree/31bd942017dc954804cf2ecc17d885ead4d2213e)）为以下 13 部作品均标注 **Play `P3`（完整指令与存档兼容） / Modding `M3`**，并在上游仓库附带桌面端 `tools/drive/scenarios/` 自动化场景回归。上游支持等级不直接等同于 Android 端实测通过：
+
+| # | Profile ID | 作品名称（中文 / 英文 / 日文） | `S4IC` / `SYS4`（AGE 版本） | 上游声称与回归 | Android 宿主状态 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `bg0` | 战女神 ZERO / Ikusa Megami ZERO / 戦女神ZERO | `S4IC415` / `SYS4415`（`4.15D`） | `P3 / M3`（4 组场景） | **部分**（见上表） |
+| 2 | `himegari` | 姬狩地下城大师 / Himegari Dungeon Meister / 姫狩りダンジョンマイスター | `S4IC422` / `SYS4422`（`4.24J`） | `P3 / M3`（25 组场景） | **未验证** |
+| 3 | `verita` | 战女神 VERITA / Ikusa Megami VERITA / 戦女神VERITA | `S4IC424` / `SYS4424`（`4.24N`） | `P3 / M3`（2 组场景） | **部分**（见上表） |
+| 4 | `kamidori` | 神采炼金大师 / Kamidori Alchemy Meister / 神採りアルケミーマイスター | `S4IC433` / `SYS4433`（`4.33G`） | `P3 / M3`（6 组场景 + 多章 Sweep） | **部分**（见上表） |
+| 5 | `arterial` | 创刻的动脉 / Soukoku no Arterial / 創刻のアテリアル | `S4IC438` / `SYS4438`（`4.38D`） | `P3 / M3`（6 组场景） | **部分**（见上表） |
+| 6 | `koukaku` | 魔导巧壳 ～暗之月女神在导国咏唱～ / Madou Koukaku / 魔導巧殻 ～闇の月女神は導国で詠う～ | `S4IC443` / `SYS4443`（`4.43B`） | `P3 / M3`（5 组场景） | **部分**（见上表） |
+| 7 | `ladea` | 天秤的 La DEA ～战女神 MEMORIA～ / Tenbin no La DEA / 天秤のLa DEA。 ～戦女神MEMORIA～ | `S4IC445` / `SYS4445`（`4.45D`） | `P3 / M3`（6 组场景） | **未验证** |
+| 8 | `rhapsody` | 神之狂想曲 / Kami no Rhapsody / 神のラプソディ | `S4IC446` / `SYS4446`（`4.46E`） | `P3 / M3`（4 组场景） | **未验证** |
+| 9 | `sankai` | 珊海王的圆环 / Sankaiou no Yubiwa / 珊海王の円環 | `S4IC448` / `SYS4448`（`4.48I`） | `P3 / M3`（5 组场景） | **未验证** |
+| 10 | `amayui` | 天结城堡大师 / Amayui Castle Meister / 天結いキャッスルマイスター | `S4IC450` / `SYS4450`（`4.60B`） | `P3 / M3`（5 组场景） | **未验证** |
+| 11 | `fuukan` | 封缄之都古拉塞斯塔 / Fuukan no Grasesta / 封緘のグラセスタ | `S4IC472` / `SYS4472`（`4.72`） | `P3 / M3`（4 组场景） | **未验证**（`v1.2.1` 已修复该作 Android 15 音频循环越界闪退，待补完整 Android 实测） |
+| 12 | `tenmei` | 天冥的征服者 / Tenmei no Conquista / 天冥のコンキスタ | `S4IC482` / `SYS4482`（`4.82J`） | `P3 / M3`（4 组场景） | **未验证** |
+| 13 | `labyrinth` | 天结迷宫大师 / Amayui Labyrinth Meister / 天結いラビリンスマイスター | `S4IC485` / `SYS4485`（`4.85Q`） | `P3 / M3`（4 组场景 + Live2D Cubism 3） | **未验证** |
+
+## 常见问题
+
+- **安装后桌面找不到图标**：这是预期行为。宿主是外置运行环境，没有桌面启动入口，必须从 Tyranor Next 扫描并启动。
+- **TYN 扫描未识别游戏**：确认所选目录根部包含 `SYS4INI.BIN`（忽略大小写）及对应的 `.alf` 封包，且目录未放在其他应用的 `Android/data` 或 `Android/obb` 中。
+- **汉化文本显示乱码或仍为日文**：先确认汉化形态。内嵌 GBK 汉化检查 `chineseText` 是否被误关（可设为 `"on"`）；外部文本包检查 `ome-text/<tag>/*.toml` 路径与 `language` 设置；Win32 DLL 外挂汉化（如 `ZodGame.DLL`）在 Android 端无法生效，会回退日文脚本。
+- **界面按钮或菜单图片未汉化**：若该汉化版将 BMP 图片改名为 `.AGF`，在设置中开启 `allowBmpAsAgf`。
+- **画面渲染异常或黑屏**：将 `renderBackend` 从默认 `"gl"` 切换为 `"software"` 排查 GPU 驱动兼容性问题。
+- **音频循环闪退或杂音**：请升级至 `v1.2.1` 及以上版本（已修复 WAV/xWMA 循环终点越界与解码选项 GC 问题）。
+- **虚拟按键挡住画面**：点击快捷栏「按键」可随时关闭虚拟按键，或点「隐藏」收起全部悬浮控件；也可在「设置 → 自定义按键布局」中调整位置、大小和不透明度。
+
+## 与 Tyranor Next 的启动契约
+
+宿主打包时将 [`engine/openmaid/profiles.json`](engine/openmaid/profiles.json) 写入 APK 资产 `assets/tyn/profiles.json`，供 Tyranor Next 扫描识别与宿主校验共用。入口 `AgeLaunchActivity` 对外导出，所有参数均按不可信输入校验，校验通过后在独立 `:game` 进程启动 `TyranorAgeActivity`（详见 [`engine/openmaid/host-apk/README.md`](engine/openmaid/host-apk/README.md)）。
 
 | 字段 | 约定值 / 说明 |
-| :--- | :--- |
+| --- | --- |
 | 包名 / `applicationId` | `com.tyranor.next.age` |
 | 启动 Activity（`exported=true`） | `com.tyranor.next.age.AgeLaunchActivity`（`singleTask`） |
 | 运行 Activity（`exported=false`） | `com.tyranor.next.age.TyranorAgeActivity`（`process=":game"`，继承 `GodotApp`） |
 | Intent Action | `com.tyranor.next.action.LAUNCH_AGE` |
 | `com.tyranor.next.extra.PROTOCOL_VERSION` | `int`，固定为 `1` |
 | `com.tyranor.next.extra.ENGINE` | `string`，固定为 `"age"` |
-| `com.tyranor.next.extra.GAME_DIR` | `string`，游戏根目录绝对路径（禁止 `..` 与相对路径） |
+| `com.tyranor.next.extra.GAME_DIR` | `string`，游戏根目录绝对路径（禁止 `.`/`..`、控制字符及其他应用私有目录） |
 | `com.tyranor.next.extra.LAUNCH_TARGET` | `string`（可选），匹配 `profiles.json` 中的 Profile ID（如 `bg0`、`verita`、`arterial`） |
-| `com.tyranor.next.extra.GAME_KEY` | `string`（可选），16～64 位十六进制，用于查找旧档。省略时使用 `SHA-256("<profile>\n<canonicalDir>")` |
-| `com.tyranor.next.extra.SETTINGS_JSON` | `string`（可选），UTF-8 JSON 运行配置 |
+| `com.tyranor.next.extra.GAME_KEY` | `string`（可选），16–64 位小写十六进制，用于查找旧档；省略时按 `SHA-256("<profileOrTarget>\n<canonicalDir>")` 计算 |
+| `com.tyranor.next.extra.SETTINGS_JSON` | `string`（可选），UTF-8 扁平 JSON 配置（上限 32 KiB） |
 | `com.tyranor.next.extra.LOCALE` | `string`（可选），主程序语言（如 `zh-CN` / `ja` / `en`） |
-
-### 存档与旧版迁移
-
-宿主将 `<GAME_DIR>/ome-data/` 作为 `--data-root`。存档通常位于 `ome-data/SAVE/`，具体子目录由游戏的 `SAVEPATH` 和 `REGFILEPATH` 决定。移动或备份游戏时，请保留整个 `ome-data/`。同一游戏目录下的不同启动配置共用这份数据。
-
-- 首次启动时，若目标目录不存在或为空，宿主按原来的 `gameKey` 查找 `<ExternalFilesDir>/games/<gameKey>/ome-data/`，复制存档、恢复快照和运行设置，保留旧目录。旧配置无法确认游戏路径时会询问是否复制。
-- 目标目录非空时直接使用其中的数据，不合并旧档。复制失败时停止启动，可在恢复写入权限或释放空间后重试。
-- 如果升级前已移动游戏，同时 `gameKey` 也发生变化，宿主无法自动匹配旧档。请在游戏关闭时将对应旧目录的内容备份后复制到空的 `<GAME_DIR>/ome-data/`。
 
 ### 下发设置项（`SETTINGS_JSON`）
 
-宿主每次启动时写入 `<GAME_DIR>/ome-data/tyn-launch.json`，并传递命令行参数。
+宿主在启动前将配置写入 `<GAME_DIR>/ome-data/tyn-launch.json` 并传递对应命令行参数：
 
 | JSON 键 | 类型与可选值 | 默认值 | 说明 |
-| :--- | :--- | :--- | :--- |
-| `renderBackend` | `"gl"` / `"software"` | `"gl"` | 渲染后端（OpenGL ES 3.2 GPU 加速或软件渲染） |
-| `chineseText` | `"auto"` / `"on"` / `"off"` | `"auto"` | 汉化文本识别（自动探测 GBK 脚本覆盖、强制开启或关闭） |
-| `language` | `""` / `"zh-hans"` / `"zh-hant"` / `"ja"` / `"en"` | `""` | `ome-text/` 语言包标签（留空随主程序 `LOCALE`） |
+| --- | --- | --- | --- |
+| `renderBackend` | `"gl"` / `"software"` | `"gl"` | 渲染后端（OpenGL ES GPU 加速或软件渲染） |
+| `chineseText` | `"auto"` / `"on"` / `"off"` | `"auto"` | 内置 GBK 汉化文本识别（自动探测、强制开启或关闭） |
+| `language` | `""` / `"zh-hans"` / `"zh-hant"` / `"ja"` / `"en"` | `""` | `ome-text/` 语言包与界面语言标签（留空回退 `LOCALE`） |
 | `noMods` | `boolean` | `true` | 禁用外部 Mod 注入以保持原版兼容启动 |
-| `allowBmpAsAgf` | `boolean` | `false` | 强制允许将伪装 `.AGF` 的 BMP 贴图作为图片加载 |
+| `allowBmpAsAgf` | `boolean` | `false` | 允许将伪装 `.AGF` 的 BMP 贴图作为图片加载 |
 | `touchControls` | `boolean` | `true` | 是否显示悬浮快捷栏与虚拟按键（`false` 时两者都不显示） |
 
-### 补丁分层：通用运行时与 TYN 专属
+## 怎么适配、排查或补充测试
 
-补丁 `0006`–`0009` 是与上游 [OpenMaidEngine PR #5](https://github.com/OpenMaid/OpenMaidEngine/pull/5) 对齐的通用 Android 运行时（`0006` 使 `android/` 与 PR #5 的独立构建一致，`0007`–`0009` 为模态挂起修复、宿主扩展点 `AndroidHostOptions` 与虚拟按键），其中不含任何 TYN 相关内容；`0010` 是唯一的 TYN 专属补丁，只新增 `AndroidMain.TynHost.cs`、`TynLaunchOptions.cs` 及其单测，经 `ConfigureHost` 扩展点读取 `tyn-launch.json` 的 `tynHost` / `touchControls` / `language`。补丁 `0011` 适配上游的音频缓存、GPU 渲染和共享字体接口。以后改通用运行时时，请在补丁分支上与 TYN 专属改动分开提交。
+请按[游戏适配与排查指南](docs/porting-guide.md)根据改动类型选择步骤。指南涵盖游戏版本与汉化形态核对、上游与宿主边界、封缄之都音频循环修复案例、补丁导出与构建验证命令、故障定位顺序和可填写的验收记录表。
 
-## 游戏内悬浮按键与虚拟按键
+## 本地构建与发布
 
-- **快捷栏**：左侧「右键 / 历史 / 菜单 / 设置」，右侧「自动 / 快进 / 截图 / 按键 / 隐藏」，图标+文字，开启中的功能高亮。「隐藏」会收起全部悬浮按钮，只在右上角留一个「···」小把手，点它恢复。界面文字跟随启动配置的 `language`（中文或英文），没有时跟随系统，也可在游戏菜单里切换。
-- **虚拟按键**：默认关闭，不挡纯剧情游戏的画面；点「按键」或在「设置」里开启。按键发送的是 AGE 引擎认的 Win32 键盘键，所以对各款 AGE 游戏通用：方向键（八方向）、`Z` 决定、`X` 取消、`C` 按住快进、`Shift` 特殊、`PgUp`/`PgDn` 前后切换、`Tab` / `Q` / `Space` 副键。支持按住、多指同按和滑动换键，弹窗、切后台、隐藏或进入编辑时会静默松开所有按键，不会卡键。
-- **自定义布局**：「设置 → 自定义按键布局」进入编辑模式，此时游戏暂停且不接收输入。可以拖动位置、放大缩小、添加按键或方向键、删除，以及从列表中给按键改键（含 `Enter` / `Esc` / `Backspace` / `Ctrl`）。可以保存、取消或恢复默认。
-- **保存位置**：开关、隐藏状态、不透明度与布局按游戏分别保存在该游戏数据目录的 `android-overlay.json` 中。坐标按屏幕比例保存，换分辨率也不会跑出屏幕；文件损坏时回退默认布局。
-- **为何走键盘而不是手柄通道**：游戏自带的「ボタン設定」页改的是**手柄按钮到逻辑动作**的映射（op `0x107`），键盘键由脚本固定（op `0x10c`，界面上标注的 `[Z]`、`[X]` 等），游戏还会直接轮询键盘（op `0x10e`）。Android 端目前也不转发手柄输入，所以虚拟按键统一走键盘通道。
-
-## 游戏识别目录
-
-- [`tools/openmaid/export-catalog.py`](tools/openmaid/export-catalog.py) 从上游 `engine/Ome.Engine/Profiles/*.json` 提取 **13 个内置 Profile** 与 `S4IC*` 目录头映射生成 [`engine/openmaid/profiles.json`](engine/openmaid/profiles.json)，打包至 APK `assets/tyn/profiles.json`。
-- 运行时与扫描均支持任意包含 `SYS4INI.BIN`（忽略大小写）的目录识别，不会局限于特定目录名；未命中内置 13 作品但同目录存在 `S4IC` 头 `SYS4INI.BIN` 与 `.alf` 封包的游戏也可由 `Tyranor-Next` 识别并在通用路径尝试运行。
-
-## 已测试可游玩游戏与引擎支持清单
-
-按验证层级区分：**Android 实测可游玩**指已在 Android / MuMu 模拟器实机环境完成启动并推进至游玩/存读档流程；**P3 / M3 引擎完整支持**指上游 `OpenMaidEngine`（当前锁定 [`31bd942017dc`](https://github.com/OpenMaid/OpenMaidEngine/tree/31bd942017dc954804cf2ecc17d885ead4d2213e)）已实现该作脚本全部指令并具备完整存档兼容与 `drive` 自动化场景回归（桌面端实测对照，部分作品尚待补齐 Android 端实测）。
-
-### Android 端实测可游玩（5 部，含多种汉化形态）
-
-| 作品（中文 / 原名） | Profile ID | 目录头 / ABI（引擎版本） | 测试环境 | 已实测通过内容与备注 |
-| :--- | :--- | :--- | :--- | :--- |
-| 神采炼金大师<br>（神採りアルケミーマイスター） | `kamidori` | `S4IC433` / `SYS4433`<br>（AGE `4.33G`） | `Tyranor-Next` + 宿主 APK<br>（MuMu Android 12 / 真机 `arm64-v8a`） | SAF 扫描与真机目录入库并由 TYN 拉起；Logo/OP 视频播放、标题与开新游戏、内置 GBK 汉化文本正常渲染、中文悬浮快捷栏与菜单/截图交互、立绘/工坊/系统菜单切换、手动存档写入（`SAVE00.DAT` / `SAVE00.STH` / `RT.DAT` / `SAVE.DAT`）、强杀冷重启 `Load Data` 读档恢复及退出返回 TYN。 |
-| 魔导巧壳 ～暗之月女神在导国咏唱～<br>（魔導巧殻 ～闇の月女神は導国で詠う～） | `koukaku` | `S4IC443` / `SYS4443`<br>（AGE `4.43B`） | `Tyranor-Next` + 宿主 APK<br>（MuMu Android 12） | SAF 扫描入库并由 TYN 拉起；Logo/OP 视频播放、标题与开新游戏、事件 CG 与立绘 Cut-in、对话推进、环形右键菜单及退出返回 TYN。注：基于 Win32 `ZodGame.DLL` 的 V3 外挂汉化在 Android 端自动回退原版 v1.03 日文脚本运行；需配合 `ome-text/` 外部文本包或内嵌脚本汉化以显示中文。 |
-| 创刻的动脉<br>（創刻のアテリアル） | `arterial` | `S4IC438` / `SYS4438`<br>（AGE `4.38D`） | Android 宿主<br>（MuMu Android 12，`1024×576`） | 覆盖日文原版、内置 GBK 汉化（`chs-arterial`）及外部 `ome-text/` 文本包多目录并存隔离；`LOGO.MPG` / `OP.MPG` / `PRO.MPG` 等音视频播放与跳过、中/日文对话、历史记录（Backlog）、环形菜单、状态界面、工具栏隐藏/恢复、存档写入与跨版本读档（`SAVE00.DAT`）。 |
-| 战女神 ZERO<br>（戦女神ZERO） | `bg0` | `S4IC415` / `SYS4415`<br>（AGE `4.15D`） | Android 宿主<br>（MuMu Android 12，`800×600`） | `LOGO.AGF` / `OP.AGF` 及战斗特效 `.AGF` 音视频播放、标题、对话与自动推进、历史记录、地图操作、完整战斗与战后结算、SAF 授权与断电/强杀恢复及存档写入读取（`SAVE.DAT` / `RT.DAT` / `SAVE00.DAT` / `SAVE00.STH`）。 |
-| 战女神 VERITA<br>（戦女神VERITA） | `verita` | `S4IC424` / `SYS4424`<br>（AGE `4.24N`） | Android 宿主<br>（MuMu Android 12，`1024×576`） | `LOGO.AGF` / `OP.AGF` 播放及跳过/重播、标题、开新游戏、对话推进、历史记录、环形右键菜单、存读档确认与存档恢复、工具栏隐藏及退出确认。 |
-
-### 全部 13 部内置支持作品总表（`OpenMaidEngine` P3 / M3）
-
-上游所有内置作品均已达到 **Play `P3 (complete)`**（全指令覆盖 + 存档读写兼容）与 **Modding `M3 (base mod)`** 标准，并附有自动化场景回归测试（`tools/drive/scenarios/`）：
-
-| # | Profile ID | 作品名称（日文 / 英文） | `S4IC` / `SYS4`（引擎） | 引擎级支持 | 自动化回归与实测情况 | Android 端状态 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 1 | `bg0` | 戦女神ZERO<br>（Ikusa Megami ZERO） | `S4IC415` / `SYS4415`（`4.15D`） | `P3` / `M3` | `bg0` 4 组自动化场景 + Android 含战斗/断电恢复专项回归 | **Android 实测可玩** |
-| 2 | `himegari` | 姫狩りダンジョンマイスター<br>（Himegari Dungeon Meister） | `S4IC422` / `SYS4422`（`4.24J`） | `P3` / `M3` | `himegari` 25 组自动化场景（开场、UI、特效、快捷键、存读档等） | 引擎已支持，待 Android 实测 |
-| 3 | `verita` | 戦女神VERITA<br>（Ikusa Megami VERITA） | `S4IC424` / `SYS4424`（`4.24N`） | `P3` / `M3` | `verita` 2 组自动化场景 + Android 启动/视频/菜单/存读档验证 | **Android 实测可玩** |
-| 4 | `kamidori` | 神採りアルケミーマイスター<br>（Kamidori Alchemy Meister） | `S4IC433` / `SYS4433`（`4.33G`） | `P3` / `M3` | `kamidori` 6 组场景 + 多章实机对比扫描（Sweep）+ TYN 联动验证 | **Android 实测可玩** |
-| 5 | `arterial` | 創刻のアテリアル<br>（Soukoku no Arterial） | `S4IC438` / `SYS4438`（`4.38D`） | `P3` / `M3` | `arterial` 6 组自动化场景 + Android 日文/GBK汉化/`ome-text` 验证 | **Android 实测可玩** |
-| 6 | `koukaku` | 魔導巧殻 ～闇の月女神は導国で詠う～<br>（Madou Koukaku） | `S4IC443` / `SYS4443`（`4.43B`） | `P3` / `M3` | `koukaku` 5 组自动化场景 + TYN 联动与原生脚本运行验证 | **Android 实测可玩** |
-| 7 | `ladea` | 天秤のLa DEA。 ～戦女神MEMORIA～<br>（Tenbin no La DEA） | `S4IC445` / `SYS4445`（`4.45D`） | `P3` / `M3` | `ladea` 6 组自动化场景（含序章、选项、字体、存读档） | 引擎已支持，待 Android 实测 |
-| 8 | `rhapsody` | 神のラプソディ<br>（Kami no Rhapsody） | `S4IC446` / `SYS4446`（`4.46E`） | `P3` / `M3` | `rhapsody` 4 组自动化场景（开场、选项、序章台词、存读档） | 引擎已支持，待 Android 实测 |
-| 9 | `sankai` | 珊海王の円環<br>（Sankaiou no Yubiwa） | `S4IC448` / `SYS4448`（`4.48I`） | `P3` / `M3` | `sankai` 5 组自动化场景（含教程、剧情开场、存读档） | 引擎已支持，待 Android 实测 |
-| 10 | `amayui` | 天結いキャッスルマイスター<br>（Amayui Castle Meister） | `S4IC450` / `SYS4450`（`4.60B`） | `P3` / `M3` | `amayui` 5 组自动化场景（含 Debug 战斗、开场、存读档） | 引擎已支持，待 Android 实测 |
-| 11 | `fuukan` | 封緘のグラセスタ<br>（Fuukan no Grasesta） | `S4IC472` / `SYS4472`（`4.72`） | `P3` / `M3` | `fuukan` 4 组自动化场景（开场、选项、序章台词、存读档） | 引擎已支持，待 Android 实测 |
-| 12 | `tenmei` | 天冥のコンキスタ<br>（Tenmei no Conquista） | `S4IC482` / `SYS4482`（`4.82J`） | `P3` / `M3` | `tenmei` 4 组自动化场景（开场、选项、序章台词、存读档） | 引擎已支持，待 Android 实测 |
-| 13 | `labyrinth` | 天結いラビリンスマイスター<br>（Amayui Labyrinth Meister） | `S4IC485` / `SYS4485`（`4.85Q`） | `P3` / `M3` | `labyrinth` 4 组自动化场景 + Live2D Cubism 3 验证 | 引擎已支持，待 Android 实测 |
-
-## 本地构建与验证
-
-前置依赖为 **.NET 10 SDK（10.0.404+，含 `android` 工作负载）**、**Godot 4.7 (.NET / Mono) 与 Android 导出模板**、**JDK 17**、**Android SDK（含 API 36、Build Tools 36.1.0、NDK r29 `29.0.14206865`）** 和 **Python 3.10+**。
-
-```bash
-# 1. 在仓库外部克隆锁定版本的 OpenMaidEngine
-git -c core.autocrlf=false clone https://github.com/OpenMaid/OpenMaidEngine.git ../openmaid-src
-git -C ../openmaid-src checkout --detach 31bd942017dc954804cf2ecc17d885ead4d2213e
-
-# 2. 运行 Python 工具单测、Manifest 校验、Java 宿主契约测试与上游补丁校验
-python tools/openmaid/check-host-manifest.py
-python tools/openmaid/test-host-manifest.py
-python tools/openmaid/test-upstream-integrity.py
-python tools/openmaid/test-patch-series.py
-python tools/openmaid/test-export-catalog.py
-python tools/openmaid/test-sync-upstream.py
-python tools/openmaid/apply-patches.py --source ../openmaid-src
-python tools/openmaid/verify-upstream.py --source ../openmaid-src --patched
-python tools/openmaid/export-catalog.py --source ../openmaid-src --check
-dotnet test ../openmaid-src/android/tests/Ome.Android.Tests.csproj -c Release
-
-# 3. 构建并校验双 ABI 宿主 APK（中间文件输出到仓库外 --build-root）
-python tools/openmaid/build-apk.py --dev --source ../openmaid-src --build-root ../openmaid-build --output-apk ../openmaid-build/Tyranor-Next-AGE.apk
-```
-
-Windows 环境若本地已预编译 `libome_movie_ffmpeg.so`，可传入 `--native-libs-dir <dir>` 复用双 ABI 原生库。
+- **本地构建与检验**：前置依赖与完整命令见 [`AGENTS.md`](AGENTS.md#6-按改动范围检查与提交) 与 [`engine/openmaid/host-apk/README.md`](engine/openmaid/host-apk/README.md)。所有构建中间目录必须位于仓库与上游克隆之外；Windows 环境需通过 `--native-libs-dir` 传入预编译的双 ABI `libome_movie_ffmpeg.so`。
+- **补丁与上游同步**：见 [`engine/openmaid/patches/README.md`](engine/openmaid/patches/README.md)。
+- **正式发布**：推送 `v*` 标签或手动触发 [`Build OpenMaid Host APK`](.github/workflows/openmaid-host-release.yml) 传入 `release_tag`，工作流会自动同步上游、重放补丁、更新 `profiles.json` 与 `source-lock.json`、校验并签名发布 `Tyranor-Next-AGE.apk`、校验和与许可证包。
 
 ## 开源许可
 
-本仓库与上游 `OpenMaidEngine` 均采用 **MIT** 协议（见 [LICENSE](LICENSE)）；APK 内含的 FFmpeg 遵循 LGPL-2.1-or-later，相关声明与源码复现方式见 [NOTICE.md](NOTICE.md)。
+本仓库与上游 `OpenMaidEngine` 均采用 **MIT** 协议（见 [LICENSE](LICENSE)）；APK 内含的 FFmpeg 遵循 LGPL-2.1-or-later，第三方声明与源码复现方式见 [NOTICE.md](NOTICE.md)。
