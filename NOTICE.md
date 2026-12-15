@@ -1,6 +1,6 @@
 # 第三方声明与开源许可（Third-Party Notices）
 
-`Tyranor-Next-AGE` 是专为 `Tyranor-Next` 提供 AliceSoft System 4 / AGE（`OpenMaidEngine`）外置宿主 APK 的包装与适配仓库，自有代码采用与上游一致的 **MIT** 协议发布（见根目录 [LICENSE](LICENSE)）。
+`Tyranor-Next-AGE` 是专为 `Tyranor-Next` 提供 Eushully（エウシュリー）AGE 引擎（SYS4 / `OpenMaidEngine`）外置宿主 APK 的包装与适配仓库，自有代码采用与上游一致的 **MIT** 协议发布（见根目录 [LICENSE](LICENSE)）。
 
 ## 1. 上游核心引擎
 
