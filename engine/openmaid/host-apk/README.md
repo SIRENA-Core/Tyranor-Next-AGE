@@ -16,4 +16,4 @@
 
 ## 校验与构建
 
-静态清单校验、纯 JVM 契约单测与全链路 APK 构建命令见 [`AGENTS.md`](../../../AGENTS.md#标准校验与构建命令) 与 [`docs/porting-guide.md`](../../../docs/porting-guide.md#5-构建宿主-apk-并在-tyn-中验收)。
+静态清单校验、纯 JVM 契约单测与全链路 APK 构建命令见 [`AGENTS.md`](../../../AGENTS.md#标准校验命令) 与 [`docs/porting-guide.md`](../../../docs/porting-guide.md#4-构建宿主-apk-并在-tyn-中验收)。
