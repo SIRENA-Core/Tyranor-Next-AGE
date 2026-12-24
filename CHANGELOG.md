@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- 更换应用图标：新增自适应图标（含单色图层）与各密度的方形、圆形图标。
+
 ## v1.2.1
 
 - 修复 WAV 音频循环回环越界闪退（同步上游 [OpenMaidEngine PR #6](https://github.com/OpenMaid/OpenMaidEngine/pull/6) 的 `SetWaveLoop` 修法）：将 `LoopWholeWave` 与 `ApplyPlayRange` 的 `AudioStreamWav.LoopEnd` 上界限制为 `frames - 1`，并在不足 2 帧时关闭前向循环，修复《封缄之都古拉塞斯塔》等作品在 Android 15 上音频回环崩溃的问题。
